@@ -39,54 +39,56 @@ export function CompareView({
   };
 
   return (
-    <div className="mx-auto flex w-full max-w-[1080px] flex-1 flex-col gap-6 px-4 py-8 lg:px-6">
+    <div className="mx-auto flex w-full max-w-[1080px] flex-1 flex-col gap-6 pb-[calc(2rem+env(safe-area-inset-bottom,0px))] pl-[max(1rem,env(safe-area-inset-left,0px))] pr-[max(1rem,env(safe-area-inset-right,0px))] pt-6 sm:pt-8 lg:px-6">
       <div>
         <h1 className="text-[22px] font-medium tracking-[-0.02em] text-[#f5f6f8]">
           KAIRO Adaptive vs. Fixed Large Model
         </h1>
         <p className="mt-1 text-[13.5px] text-[#828794]">
           Compare KAIRO's adaptive routing, RAG, and parallel verification against a plain{" "}
-          <span className="font-mono-tabular text-[#d2d6df]">Input → Large Model → Output</span> pipeline.
+          <span className="font-mono-tabular break-words text-[#d2d6df]">Input → Large Model → Output</span> pipeline.
         </p>
       </div>
 
       {/* Controls */}
       <div className="flex flex-col gap-3">
-        <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center">
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void handleRun();
+          }}
+          className="flex flex-col gap-2.5 sm:flex-row sm:items-center"
+        >
           <input
             type="text"
+            enterKeyHint="go"
+            autoCapitalize="sentences"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") {
-                e.preventDefault();
-                void handleRun();
-              }
-            }}
             placeholder="Enter a prompt to compare..."
-            className="h-[38px] flex-1 rounded-[8px] border border-[#242730] bg-[#141518] px-3.5 text-[13.5px] text-[#f5f6f8] placeholder-[#828794] focus:border-[#638cff] focus:outline-none"
+            aria-label="Prompt to compare"
+            className="min-h-[44px] flex-1 rounded-[8px] border border-[#242730] bg-[#141518] px-3.5 text-[16px] text-[#f5f6f8] placeholder-[#828794] focus:border-[#638cff] focus:outline-none sm:h-[40px] sm:min-h-[40px] sm:text-[13.5px]"
           />
           <button
-            type="button"
-            onClick={() => void handleRun()}
+            type="submit"
             disabled={loading}
-            className="inline-flex h-[38px] shrink-0 items-center justify-center gap-2 rounded-[8px] bg-[#0007cd] px-4 text-[13px] font-medium text-[#f5f6f8] transition-colors hover:bg-[#1422e8] disabled:opacity-50"
+            className="inline-flex min-h-[44px] shrink-0 select-none items-center justify-center gap-2 rounded-[8px] bg-[#0007cd] px-4 text-[13px] font-medium text-[#f5f6f8] transition-[background-color,transform] duration-150 hover:bg-[#1422e8] active:scale-[0.98] active:bg-[#0005a3] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#638cff] disabled:opacity-50 sm:h-[40px] sm:min-h-[40px]"
           >
             <Play size={14} weight="fill" />
             {loading ? "Comparing..." : "Run Compare"}
           </button>
-        </div>
+        </form>
 
         {/* Quick Easy / Medium / Hard Presets */}
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="text-[11.5px] text-[#5a5e68]">Try:</span>
+        <div className="-mx-4 flex snap-x snap-mandatory scroll-px-4 items-center gap-2 overflow-x-auto overscroll-x-contain px-4 pb-1 sm:mx-0 sm:flex-wrap sm:overflow-visible sm:px-0 sm:pb-0">
+          <span className="shrink-0 snap-start text-[11.5px] text-[#5a5e68]">Try:</span>
           {PROMPT_SUGGESTIONS.map((item) => (
             <button
               key={item.tier}
               type="button"
               disabled={loading}
               onClick={() => void handleRun(item.query)}
-              className="rounded-full border border-[#22252e] bg-[#141518] px-3 py-1 text-[12px] text-[#a6aab4] transition-colors hover:border-[#363b47] hover:text-[#f5f6f8] disabled:opacity-50"
+              className="min-h-[44px] shrink-0 snap-start select-none whitespace-nowrap rounded-full border border-[#22252e] bg-[#141518] px-3.5 py-1.5 text-[12px] text-[#a6aab4] transition-[border-color,color,background-color,transform] duration-150 hover:border-[#363b47] hover:text-[#f5f6f8] active:scale-[0.98] active:border-[#4b5162] active:bg-[#1c1e26] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#638cff] disabled:opacity-50 sm:min-h-[34px] sm:whitespace-normal sm:px-3 sm:py-1"
             >
               <span className="font-medium text-[#f5f6f8]">{item.tier}:</span> {item.pipeline}
             </button>
@@ -95,7 +97,10 @@ export function CompareView({
       </div>
 
       {error && (
-        <div className="rounded-[8px] border border-[#ff5555]/50 bg-[#2e1214] px-4 py-3 text-[13px] text-[#ff5555]">
+        <div
+          role="alert"
+          className="break-words [overflow-wrap:anywhere] rounded-[8px] border border-[#ff5555]/50 bg-[#2e1214] px-4 py-3 text-[13px] text-[#ff5555]"
+        >
           {error}
         </div>
       )}
@@ -138,15 +143,15 @@ export function CompareView({
           {/* 2-Column Side-by-Side Comparison */}
           <div className="grid gap-6 lg:grid-cols-2">
             {/* KAIRO Adaptive */}
-            <article className="flex flex-col justify-between rounded-[12px] border border-[#638cff]/35 bg-[#141518]/90 p-5">
-              <div>
+            <article className="flex min-w-0 flex-col justify-between rounded-[12px] border border-[#638cff]/35 bg-[#141518]/90 p-4 sm:p-5">
+              <div className="min-w-0">
                 <div className="flex flex-wrap items-baseline justify-between gap-2">
-                  <div>
+                  <div className="min-w-0">
                     <h2 className="text-[15px] font-semibold text-[#f5f6f8]">KAIRO Adaptive</h2>
-                    <p className="text-[12px] text-[#638cff]">{getPlanLabel(result.kairo.plan)}</p>
+                    <p className="break-words text-[12px] text-[#638cff]">{getPlanLabel(result.kairo.plan)}</p>
                   </div>
                   <span
-                    className={`font-mono-tabular rounded-full border px-2.5 py-0.5 text-[11px] ${
+                    className={`font-mono-tabular shrink-0 rounded-full border px-2.5 py-0.5 text-[11px] ${
                       result.kairo.under_sla
                         ? "border-[#33d17a]/35 bg-[#10281c] text-[#33d17a]"
                         : "border-[#f5a524]/35 bg-[#2b1f0d] text-[#f5a524]"
@@ -163,12 +168,12 @@ export function CompareView({
                   <span>{Math.round(result.kairo.confidence.calibrated * 100)}% reliability</span>
                 </div>
 
-                <p className="mt-4 max-w-[65ch] text-[14.5px] leading-[1.68] text-[#eceef2]">
+                <p className="mt-4 max-w-[65ch] break-words [overflow-wrap:anywhere] text-[14.5px] leading-[1.68] text-[#eceef2]">
                   {result.kairo.answer}
                 </p>
               </div>
 
-              <div className="mt-5 flex items-center justify-between border-t border-[#1f222a] pt-3.5">
+              <div className="mt-5 flex flex-wrap items-center justify-between gap-2.5 border-t border-[#1f222a] pt-3.5">
                 <ExecutionDagButton
                   active={selectedTraceId === result.kairo.trace_id}
                   onClick={() => onInspectDag(result.kairo)}
@@ -184,17 +189,17 @@ export function CompareView({
             </article>
 
             {/* Fixed Large Model (Input -> Large Model -> Output) */}
-            <article className="flex flex-col justify-between rounded-[12px] border border-[#22252e] bg-[#141518]/90 p-5">
-              <div>
+            <article className="flex min-w-0 flex-col justify-between rounded-[12px] border border-[#22252e] bg-[#141518]/90 p-4 sm:p-5">
+              <div className="min-w-0">
                 <div className="flex flex-wrap items-baseline justify-between gap-2">
-                  <div>
+                  <div className="min-w-0">
                     <h2 className="text-[15px] font-medium text-[#f5f6f8]">Fixed Large Model</h2>
-                    <p className="font-mono-tabular text-[11.5px] text-[#828794]">
+                    <p className="font-mono-tabular break-words text-[11.5px] text-[#828794]">
                       Input → Large Model → Output
                     </p>
                   </div>
                   <span
-                    className={`font-mono-tabular rounded-full border px-2.5 py-0.5 text-[11px] ${
+                    className={`font-mono-tabular shrink-0 rounded-full border px-2.5 py-0.5 text-[11px] ${
                       result.baseline.under_sla
                         ? "border-[#262932] bg-[#181a1f] text-[#f5f6f8]"
                         : "border-[#ff5555]/35 bg-[#2e1214] text-[#ff5555]"
@@ -211,12 +216,12 @@ export function CompareView({
                   <span>No RAG · Unverified</span>
                 </div>
 
-                <p className="mt-4 max-w-[65ch] text-[14.5px] leading-[1.68] text-[#a6aab4]">
+                <p className="mt-4 max-w-[65ch] break-words [overflow-wrap:anywhere] text-[14.5px] leading-[1.68] text-[#a6aab4]">
                   {result.baseline.answer}
                 </p>
               </div>
 
-              <div className="mt-5 flex items-center justify-between border-t border-[#1f222a] pt-3.5">
+              <div className="mt-5 flex flex-wrap items-center justify-between gap-2.5 border-t border-[#1f222a] pt-3.5">
                 {result.baseline.trace ? (
                   <ExecutionDagButton
                     active={selectedTraceId === result.baseline.trace.trace_id}

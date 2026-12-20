@@ -1,5 +1,14 @@
 @import "tailwindcss";
 
+/* Gate hover utilities to fine Hover-capable pointers so touch taps never leave sticky hover states */
+@custom-variant hover {
+  @media (hover: hover) and (pointer: fine) {
+    &:hover {
+      @slot;
+    }
+  }
+}
+
 @theme inline {
   --color-background: var(--canvas);
   --color-foreground: var(--ink);
@@ -64,6 +73,39 @@ body,
   font-family: "Geist", "Inter", ui-sans-serif, system-ui, sans-serif;
 }
 
+/* Mobile-native platform baseline */
+html,
+body {
+  -webkit-tap-highlight-color: transparent;
+  -webkit-text-size-adjust: 100%;
+  overscroll-behavior: none;
+  color-scheme: dark;
+}
+
+@layer base {
+  button,
+  a,
+  [role="button"] {
+    touch-action: manipulation;
+  }
+
+  button,
+  [role="button"] {
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+  }
+}
+
+/* Prevent iOS Safari auto-zoom on inputs under 16px on coarse-pointer touch devices */
+@media (pointer: coarse) {
+  input,
+  textarea,
+  select {
+    font-size: 16px;
+  }
+}
+
 .font-mono-tabular {
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
   font-variant-numeric: tabular-nums;
@@ -124,7 +166,9 @@ body,
 
 @media (prefers-reduced-motion: reduce) {
   .kairo-dock-bar,
-  .kairo-orb-actor {
+  .kairo-orb-actor,
+  .animate-collapsible-down,
+  .animate-collapsible-up {
     transition: none !important;
     animation: none !important;
   }
@@ -166,16 +210,60 @@ body,
     to bottom,
     transparent 0px,
     #000 26px,
-    #000 calc(100% - 148px),
-    rgba(0, 0, 0, 0.45) calc(100% - 92px),
-    transparent calc(100% - 28px)
+    #000 calc(100% - 148px - env(safe-area-inset-bottom, 0px)),
+    rgba(0, 0, 0, 0.45) calc(100% - 92px - env(safe-area-inset-bottom, 0px)),
+    transparent calc(100% - 28px - env(safe-area-inset-bottom, 0px))
   );
   mask-image: linear-gradient(
     to bottom,
     transparent 0px,
     #000 26px,
-    #000 calc(100% - 148px),
-    rgba(0, 0, 0, 0.45) calc(100% - 92px),
-    transparent calc(100% - 28px)
+    #000 calc(100% - 148px - env(safe-area-inset-bottom, 0px)),
+    rgba(0, 0, 0, 0.45) calc(100% - 92px - env(safe-area-inset-bottom, 0px)),
+    transparent calc(100% - 28px - env(safe-area-inset-bottom, 0px))
   );
+}
+
+/* Tighten scroll fade on narrow mobile screens so chat text above the dock stays legible */
+@media (max-width: 639px) {
+  .chat-scroll-fade {
+    -webkit-mask-image: linear-gradient(
+      to bottom,
+      transparent 0px,
+      #000 14px,
+      #000 calc(100% - 108px - env(safe-area-inset-bottom, 0px)),
+      rgba(0, 0, 0, 0.5) calc(100% - 68px - env(safe-area-inset-bottom, 0px)),
+      transparent calc(100% - 20px - env(safe-area-inset-bottom, 0px))
+    );
+    mask-image: linear-gradient(
+      to bottom,
+      transparent 0px,
+      #000 14px,
+      #000 calc(100% - 108px - env(safe-area-inset-bottom, 0px)),
+      rgba(0, 0, 0, 0.5) calc(100% - 68px - env(safe-area-inset-bottom, 0px)),
+      transparent calc(100% - 20px - env(safe-area-inset-bottom, 0px))
+    );
+  }
+}
+
+/* Further tighten fade on short/landscape viewports or when the software keyboard compresses 100dvh */
+@media (max-height: 560px) {
+  .chat-scroll-fade {
+    -webkit-mask-image: linear-gradient(
+      to bottom,
+      transparent 0px,
+      #000 10px,
+      #000 calc(100% - 76px - env(safe-area-inset-bottom, 0px)),
+      rgba(0, 0, 0, 0.55) calc(100% - 44px - env(safe-area-inset-bottom, 0px)),
+      transparent calc(100% - 12px - env(safe-area-inset-bottom, 0px))
+    );
+    mask-image: linear-gradient(
+      to bottom,
+      transparent 0px,
+      #000 10px,
+      #000 calc(100% - 76px - env(safe-area-inset-bottom, 0px)),
+      rgba(0, 0, 0, 0.55) calc(100% - 44px - env(safe-area-inset-bottom, 0px)),
+      transparent calc(100% - 12px - env(safe-area-inset-bottom, 0px))
+    );
+  }
 }

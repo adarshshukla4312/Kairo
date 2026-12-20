@@ -112,7 +112,7 @@ export function KairoPillFluid({ stage, settling = false, onStop }: KairoPillFlu
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    const gl = canvas.getContext("webgl", { alpha: false, antialias: true });
+    const gl = canvas.getContext("webgl", { alpha: false, antialias: true, powerPreference: "low-power" });
     if (!gl) return;
 
     const compile = (type: number, src: string) => {
@@ -153,49 +153,105 @@ export function KairoPillFluid({ stage, settling = false, onStop }: KairoPillFlu
     let last = performance.now();
     let intensity = 0.9;
     let rafId = 0;
-    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    let isVisible = !document.hidden;
+    let needsReducedDraw = true;
+    const reducedMql = window.matchMedia("(prefers-reduced-motion: reduce)");
+    let reduced = reducedMql.matches;
+
+    const onReducedChange = (e: MediaQueryListEvent) => {
+      reduced = e.matches;
+      needsReducedDraw = true;
+    };
+    reducedMql.addEventListener("change", onReducedChange);
+
+    const onContextLost = (e: Event) => {
+      e.preventDefault();
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    };
+    const onContextRestored = () => {
+      needsReducedDraw = true;
+      if (isVisible && !rafId) {
+        last = performance.now();
+        rafId = requestAnimationFrame(tick);
+      }
+    };
+    canvas.addEventListener("webglcontextlost", onContextLost);
+    canvas.addEventListener("webglcontextrestored", onContextRestored);
 
     const tick = (now: number) => {
+      if (!isVisible) {
+        rafId = 0;
+        return;
+      }
       const dt = Math.min(50, Math.max(0, now - last));
       last = now;
       if (!reduced) t += dt / 1000;
       const target = settlingRef.current ? 0.08 : 1.0;
+      const prevIntensity = intensity;
       intensity += (target - intensity) * 0.12;
 
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
       const w = Math.max(1, Math.floor(canvas.clientWidth * dpr));
       const h = Math.max(1, Math.floor(canvas.clientHeight * dpr));
+      let resized = false;
       if (canvas.width !== w || canvas.height !== h) {
         canvas.width = w;
         canvas.height = h;
         gl.viewport(0, 0, w, h);
+        resized = true;
       }
 
-      gl.uniform2f(u.res, canvas.width, canvas.height);
-      gl.uniform1f(u.time, reduced ? 0 : t);
-      gl.uniform1f(u.intensity, intensity);
-      gl.uniform3fv(u.c1, [0.0, 0.03, 0.8]);
-      gl.uniform3fv(u.c2, [0.16, 0.34, 1.0]);
-      gl.uniform3fv(u.c3, [0.39, 0.55, 1.0]);
-      gl.uniform3fv(u.crest, [0.22, 0.74, 0.97]);
-      gl.drawArrays(gl.TRIANGLES, 0, 6);
+      if (!reduced || needsReducedDraw || resized || Math.abs(intensity - prevIntensity) > 0.002) {
+        needsReducedDraw = false;
+        gl.uniform2f(u.res, canvas.width, canvas.height);
+        gl.uniform1f(u.time, reduced ? 0 : t);
+        gl.uniform1f(u.intensity, intensity);
+        gl.uniform3fv(u.c1, [0.0, 0.03, 0.8]);
+        gl.uniform3fv(u.c2, [0.16, 0.34, 1.0]);
+        gl.uniform3fv(u.c3, [0.39, 0.55, 1.0]);
+        gl.uniform3fv(u.crest, [0.22, 0.74, 0.97]);
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+      }
       rafId = requestAnimationFrame(tick);
     };
 
+    const onVisibilityChange = () => {
+      isVisible = !document.hidden;
+      if (isVisible && !rafId) {
+        last = performance.now();
+        rafId = requestAnimationFrame(tick);
+      } else if (!isVisible && rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+
     rafId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(rafId);
+    return () => {
+      cancelAnimationFrame(rafId);
+      reducedMql.removeEventListener("change", onReducedChange);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      canvas.removeEventListener("webglcontextlost", onContextLost);
+      canvas.removeEventListener("webglcontextrestored", onContextRestored);
+      gl.deleteBuffer(buf);
+      gl.deleteShader(vs);
+      gl.deleteShader(fs);
+      gl.deleteProgram(prog);
+    };
   }, []);
 
   return (
-    <div className="flex flex-col items-center">
+    <div className="flex w-full flex-col items-center">
       <div
-        className="kairo-dock-bar is-running relative flex h-[58px] w-[276px] items-center justify-center overflow-hidden rounded-[29px]"
+        className="kairo-dock-bar is-running relative flex h-[58px] w-full max-w-[276px] items-center justify-center overflow-hidden rounded-[29px]"
         role="status"
         aria-live="polite"
       >
-        <canvas ref={canvasRef} className="absolute inset-0 h-full w-full" />
+        <canvas ref={canvasRef} className="pointer-events-none absolute inset-0 h-full w-full" />
         <span
-          className="relative z-10 -translate-y-[2px] text-[16.5px] font-medium tracking-[-0.01em] text-white"
+          className="relative z-10 max-w-full -translate-y-[2px] truncate px-4 text-[16.5px] font-medium tracking-[-0.01em] text-white"
           style={{ textShadow: "0 1px 6px rgba(0, 0, 0, 0.65)" }}
         >
           {stage}
@@ -204,7 +260,8 @@ export function KairoPillFluid({ stage, settling = false, onStop }: KairoPillFlu
       <button
         type="button"
         onClick={onStop}
-        className="mt-[10px] inline-flex h-[28px] items-center gap-1.5 rounded-full border border-[#262932] bg-[#181a1f] px-3 text-[12px] font-medium text-[#f5f6f8] transition-colors hover:border-[#363b47] hover:bg-[#21242b] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#638cff]"
+        aria-label="Stop generation"
+        className="relative mt-[10px] inline-flex h-[32px] touch-manipulation select-none items-center gap-1.5 rounded-full border border-[#262932] bg-[#181a1f] px-3.5 text-[12px] font-medium text-[#f5f6f8] transition-[background-color,border-color,transform] duration-100 ease-out before:absolute before:-inset-x-2 before:-inset-y-1.5 before:content-[''] active:scale-[0.96] active:bg-[#21242b] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#638cff] [@media(hover:hover)_and_(pointer:fine)]:hover:border-[#363b47] [@media(hover:hover)_and_(pointer:fine)]:hover:bg-[#21242b]"
       >
         <Stop weight="fill" size={11} className="text-[#ff5555]" />
         Stop

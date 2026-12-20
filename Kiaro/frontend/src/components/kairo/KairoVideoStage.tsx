@@ -200,11 +200,28 @@ export const KairoVideoStage = forwardRef<KairoVideoStageHandle, KairoVideoStage
     lastUploadAtRef.current = 0;
     latestFrameRef.current = null;
 
-    navigator.mediaDevices
-      ?.getUserMedia({
-        video: { facingMode: "environment", width: { ideal: 1280 }, height: { ideal: 720 } },
-        audio: false,
-      })
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setCamError("Camera requires HTTPS or localhost");
+      return;
+    }
+
+    const acquireCamera = async (): Promise<MediaStream> => {
+      try {
+        return await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, height: { ideal: 720 } },
+          audio: false,
+        });
+      } catch (err) {
+        const name = (err as DOMException | undefined)?.name;
+        // Fall back to any available camera when facingMode/resolution is rejected on mobile or desktop
+        if (name === "OverconstrainedError" || name === "NotFoundError") {
+          return navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+        }
+        throw err;
+      }
+    };
+
+    acquireCamera()
       .then((stream) => {
         if (cancelled) {
           stream.getTracks().forEach((t) => t.stop());
@@ -239,6 +256,8 @@ export const KairoVideoStage = forwardRef<KairoVideoStageHandle, KairoVideoStage
               }, 1200);
             }
           };
+          video.muted = true;
+          video.playsInline = true;
           video.onplaying = startCaptureLoop;
           video.onloadeddata = startCaptureLoop;
           video.srcObject = stream;
@@ -248,8 +267,16 @@ export const KairoVideoStage = forwardRef<KairoVideoStageHandle, KairoVideoStage
           void video.play().catch(() => undefined);
         }
       })
-      .catch(() => {
-        if (!cancelled) setCamError("Camera permission unavailable");
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        const name = (err as DOMException | undefined)?.name;
+        if (name === "NotAllowedError" || name === "PermissionDeniedError") {
+          setCamError("Camera permission denied — allow access in browser settings");
+        } else if (name === "NotFoundError" || name === "DevicesNotFoundError") {
+          setCamError("No camera found on this device");
+        } else {
+          setCamError("Camera unavailable — check permissions and try again");
+        }
       });
 
     return () => {
@@ -261,6 +288,8 @@ export const KairoVideoStage = forwardRef<KairoVideoStageHandle, KairoVideoStage
         streamRef.current = null;
       }
       if (videoRef.current) {
+        videoRef.current.onplaying = null;
+        videoRef.current.onloadeddata = null;
         videoRef.current.srcObject = null;
       }
     };
@@ -270,64 +299,74 @@ export const KairoVideoStage = forwardRef<KairoVideoStageHandle, KairoVideoStage
 
   return (
     <div
-      className="relative mb-3 w-[min(440px,calc(100vw-32px))] aspect-video overflow-hidden rounded-[18px] border border-white/15 bg-[#07080c]"
-      style={{ boxShadow: "0 20px 50px -12px rgba(0,0,0,0.78)" }}
+      className="relative mb-3 aspect-video overflow-hidden overscroll-contain rounded-[18px] border border-white/15 bg-[#07080c]"
+      style={{
+        width: "min(440px, calc(100vw - 32px), max(195.5px, calc((100dvh - 240px) * 1.7778)))",
+        boxShadow: "0 20px 50px -12px rgba(0,0,0,0.78)",
+      }}
     >
-      <video ref={videoRef} autoPlay playsInline muted className="h-full w-full object-cover" />
+      <video ref={videoRef} autoPlay playsInline muted disablePictureInPicture className="h-full w-full object-cover" />
       {camError && (
-        <div className="absolute inset-0 flex items-center justify-center bg-[#07080c]/90 text-xs text-[#a6aab4]">
+        <div className="absolute inset-0 flex items-center justify-center bg-[#07080c]/92 p-4 text-center text-xs leading-relaxed text-[#a6aab4]">
           {camError}
         </div>
       )}
-      {flash && <div className="pointer-events-none absolute inset-0 bg-white/25 transition-opacity duration-150" />}
+      {flash && (
+        <div className="pointer-events-none absolute inset-0 bg-white/25 transition-opacity duration-150 motion-reduce:hidden" />
+      )}
 
       {/* Top-left minimal Live Cam pill; top-center stays 100% empty for perched Kairo */}
       <div className="absolute left-3 top-3 flex items-center gap-1.5 rounded-full border border-white/10 bg-[#0f0f0f]/80 px-2.5 py-1 text-[11px] font-medium text-[#f5f6f8]">
         <span className="h-1.5 w-1.5 rounded-full bg-[#38bdf8]" />
-        Live Cam
+        <span>Live Cam</span>
       </div>
 
-      {/* Top-right Snap + Close */}
-      <div className="absolute right-3 top-3 flex items-center gap-1.5">
+      {/* Top-right Snap + Close — 36px visual with 44px non-overlapping touch targets */}
+      <div className="absolute right-2.5 top-2.5 flex items-center gap-2">
         <button
           type="button"
           onClick={() => void captureAndUpload(true)}
+          aria-label="Snap camera frame"
           title="Snap frame now"
-          className="flex h-7 w-7 items-center justify-center rounded-full border border-white/15 bg-[#0f0f0f]/80 text-[#f5f6f8] transition-colors hover:bg-[#21242b]"
+          className="relative flex h-9 w-9 touch-manipulation select-none items-center justify-center rounded-full border border-white/15 bg-[#0f0f0f]/85 text-[#f5f6f8] transition-[background-color,transform] duration-100 ease-out before:absolute before:-inset-1 before:content-[''] active:scale-[0.94] active:bg-[#21242b] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#638cff] [@media(hover:hover)_and_(pointer:fine)]:hover:bg-[#21242b]"
         >
-          <Camera size={14} />
+          <Camera size={16} />
         </button>
         <button
           type="button"
           onClick={onClose}
+          aria-label="Cancel video session"
           title="Cancel video session"
-          className="flex h-7 w-7 items-center justify-center rounded-full border border-white/15 bg-[#0f0f0f]/80 text-[#f5f6f8] transition-colors hover:bg-[#2e1214] hover:text-[#ff5555]"
+          className="relative flex h-9 w-9 touch-manipulation select-none items-center justify-center rounded-full border border-white/15 bg-[#0f0f0f]/85 text-[#f5f6f8] transition-[background-color,color,transform] duration-100 ease-out before:absolute before:-inset-1 before:content-[''] active:scale-[0.94] active:bg-[#2e1214] active:text-[#ff5555] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#638cff] [@media(hover:hover)_and_(pointer:fine)]:hover:bg-[#2e1214] [@media(hover:hover)_and_(pointer:fine)]:hover:text-[#ff5555]"
         >
-          <X size={14} />
+          <X size={16} />
         </button>
       </div>
 
       {/* Bottom-left 5-bar live audio meter */}
-      <div className="absolute bottom-3 left-3 flex h-4 items-end gap-1 rounded-full bg-[#0f0f0f]/75 px-2.5 py-1">
+      <div
+        aria-hidden="true"
+        className="absolute bottom-3 left-3 flex h-4 items-end gap-1 rounded-full bg-[#0f0f0f]/75 px-2.5 py-1"
+      >
         {audioBands.map((b, i) => (
           <span
             key={i}
-            className="w-[3px] rounded-full bg-[#38bdf8] transition-all duration-75"
+            className="w-[3px] rounded-full bg-[#38bdf8] transition-all duration-75 motion-reduce:transition-none"
             style={{ height: `${Math.max(3, Math.round(b * 12))}px` }}
           />
         ))}
       </div>
 
       {/* Bottom-right live captured frame thumbnail + size readout */}
-      <div className="absolute bottom-3 right-3 flex items-center gap-2 rounded-full border border-white/10 bg-[#0f0f0f]/80 py-0.5 pl-1 pr-2.5">
+      <div className="absolute bottom-3 right-3 flex max-w-[calc(100%-84px)] items-center gap-2 rounded-full border border-white/10 bg-[#0f0f0f]/80 py-0.5 pl-1 pr-2.5">
         {latestFrame && (
           <img
             src={latestFrame.previewUrl}
             alt="Captured frame preview"
-            className="h-5 w-7 rounded-[4px] border border-white/20 object-cover"
+            className="h-5 w-7 shrink-0 rounded-[4px] border border-white/20 object-cover"
           />
         )}
-        <span className="font-mono-tabular text-[10.5px] text-[#a6aab4]">
+        <span className="font-mono-tabular truncate text-[10.5px] text-[#a6aab4]">
           {latestFrame ? `Snapped · ~${latestFrame.kb} KB` : "Waiting for frame..."}
         </span>
       </div>

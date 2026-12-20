@@ -1,4 +1,6 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { createPortal } from "react-dom";
+import { X } from "@phosphor-icons/react";
 import type { TelemetryTrace } from "../../types/kairo";
 import { getPlanLabel } from "../../lib/dagMapper";
 import type { QueryImageThumb } from "../kairo/KairoChatDock";
@@ -106,8 +108,17 @@ export function ConversationStream({
 }: ConversationStreamProps) {
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
 
+  useEffect(() => {
+    if (!lightboxUrl) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setLightboxUrl(null);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [lightboxUrl]);
+
   return (
-    <div className="chat-scroll-fade min-h-0 flex-1 space-y-7 overflow-y-auto px-2 pt-6 pb-48">
+    <div className="chat-scroll-fade min-h-0 flex-1 space-y-7 overflow-y-auto overscroll-y-contain px-2 pt-16 pb-[calc(13rem+env(safe-area-inset-bottom,0px))] lg:pt-6">
       {turns.map((turn, idx) => {
         const isLatest = idx === turns.length - 1;
         const tr = turn.trace;
@@ -125,7 +136,7 @@ export function ConversationStream({
                       type="button"
                       onClick={() => setLightboxUrl(img.previewUrl)}
                       title={img.label || "Sent image"}
-                      className="group relative h-[56px] w-[72px] overflow-hidden rounded-[10px] border border-white/15 bg-[#141518] transition-colors hover:border-white/35 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#638cff]"
+                      className="group relative h-[56px] w-[72px] select-none overflow-hidden rounded-[10px] border border-white/15 bg-[#141518] transition-[border-color,transform] duration-150 hover:border-white/35 active:scale-[0.97] active:border-white/45 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#638cff]"
                     >
                       <img
                         src={img.previewUrl}
@@ -141,14 +152,14 @@ export function ConversationStream({
                   ))}
                 </div>
               )}
-              <div className="max-w-[60ch] rounded-[16px] bg-[#1a1c22] px-4 py-2.5 text-[14.5px] leading-relaxed text-[#f5f6f8]">
+              <div className="max-w-[min(60ch,100%)] break-words [overflow-wrap:anywhere] rounded-[16px] bg-[#1a1c22] px-4 py-2.5 text-[14.5px] leading-relaxed text-[#f5f6f8]">
                 {turn.query}
               </div>
             </div>
 
             {/* Editorial Assistant Reply Directly on Obsidian Floor */}
             {turn.error ? (
-              <div className="rounded-[10px] border border-[#ff5555]/50 bg-[#2e1214]/70 px-4 py-3 text-[13.5px] text-[#ff5555]">
+              <div className="break-words [overflow-wrap:anywhere] rounded-[10px] border border-[#ff5555]/50 bg-[#2e1214]/70 px-4 py-3 text-[13.5px] text-[#ff5555]">
                 {turn.error}
               </div>
             ) : tr ? (
@@ -165,7 +176,7 @@ export function ConversationStream({
                     <SecurityTerminationBanner security={tr.security} message={tr.answer} />
                   ) : (
                     <>
-                      <div className="max-w-[65ch] text-[15px] leading-[1.7] text-[#eceef2]">
+                      <div className="min-w-0 max-w-[min(65ch,100%)] break-words [overflow-wrap:anywhere] text-[15px] leading-[1.7] text-[#eceef2]">
                         <AiStreamingText text={tr.answer} animate={isLatest} speed={16} />
                       </div>
 
@@ -202,18 +213,32 @@ export function ConversationStream({
         );
       })}
 
-      {lightboxUrl && (
-        <div
-          onClick={() => setLightboxUrl(null)}
-          className="fixed inset-0 z-[70] flex items-center justify-center bg-black/85 p-6"
-        >
-          <img
-            src={lightboxUrl}
-            alt="Full query attachment preview"
-            className="max-h-[82vh] max-w-[90vw] rounded-xl border border-white/15"
-          />
-        </div>
-      )}
+      {lightboxUrl &&
+        createPortal(
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Image attachment preview"
+            onClick={() => setLightboxUrl(null)}
+            className="fixed inset-0 z-[70] flex items-center justify-center overscroll-contain bg-black/85 pb-[max(1rem,env(safe-area-inset-bottom,0px))] pl-[max(1rem,env(safe-area-inset-left,0px))] pr-[max(1rem,env(safe-area-inset-right,0px))] pt-[max(1rem,env(safe-area-inset-top,0px))]"
+          >
+            <button
+              type="button"
+              onClick={() => setLightboxUrl(null)}
+              aria-label="Close image preview"
+              className="fixed right-[max(1rem,env(safe-area-inset-right,0px))] top-[max(1rem,env(safe-area-inset-top,0px))] z-10 flex h-11 w-11 select-none items-center justify-center rounded-full border border-white/20 bg-[#181a1f]/90 text-[#f5f6f8] transition-[background-color,transform] duration-150 hover:bg-[#21242b] active:scale-[0.95] active:bg-[#2b2f38] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#638cff]"
+            >
+              <X size={20} weight="regular" />
+            </button>
+            <img
+              src={lightboxUrl}
+              alt="Full query attachment preview"
+              onClick={(e) => e.stopPropagation()}
+              className="max-h-[82dvh] max-w-[92vw] rounded-xl border border-white/15 object-contain"
+            />
+          </div>,
+          document.body
+        )}
     </div>
   );
 }

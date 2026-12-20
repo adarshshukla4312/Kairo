@@ -24,7 +24,11 @@ class ShaderBoundary extends Component<{ children: ReactNode }, { failed: boolea
  * Keeps the central reading corridor dark and high-contrast while lending tactile depth.
  */
 export function GrainBackdrop({ variant = "workspace" }: GrainBackdropProps) {
-  const [reducedMotion, setReducedMotion] = useState(false);
+  const [reducedMotion, setReducedMotion] = useState(
+    () =>
+      typeof window !== "undefined" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches
+  );
 
   useEffect(() => {
     const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
@@ -39,11 +43,11 @@ export function GrainBackdrop({ variant = "workspace" }: GrainBackdropProps) {
   return (
     <div
       aria-hidden="true"
-      className="pointer-events-none fixed inset-0 z-0 overflow-hidden bg-[#0f0f0f]"
+      className="pointer-events-none fixed inset-0 z-0 select-none overflow-hidden bg-[#0f0f0f]"
     >
       <ShaderBoundary>
         <div
-          className={`absolute inset-0 transition-opacity duration-500 ${
+          className={`pointer-events-none absolute inset-0 transition-opacity duration-500 ${
             isHome ? "opacity-[0.44]" : "opacity-[0.24]"
           }`}
         >
@@ -56,14 +60,14 @@ export function GrainBackdrop({ variant = "workspace" }: GrainBackdropProps) {
             noise={0.3}
             scale={1.15}
             speed={reducedMotion ? 0 : 0.16}
-            style={{ width: "100%", height: "100%" }}
+            style={{ width: "100%", height: "100%", pointerEvents: "none" }}
           />
         </div>
       </ShaderBoundary>
 
       {/* Soft obsidian reading-corridor vignette so central text & telemetry stay razor-sharp */}
       <div
-        className="absolute inset-0 transition-opacity duration-500"
+        className="pointer-events-none absolute inset-0 transition-opacity duration-500"
         style={{
           background: isHome
             ? "radial-gradient(ellipse 72% 62% at 50% 46%, rgba(15,15,15,0.48) 0%, rgba(15,15,15,0.16) 70%, rgba(15,15,15,0.55) 100%)"

@@ -193,13 +193,13 @@ export function BenchmarksView() {
   // Dedicated Live 5-Scenario Run view (shows ONLY the live run details when clicked)
   if (showLiveOnly) {
     return (
-      <div className="relative z-10 mx-auto flex w-full max-w-[1080px] flex-1 flex-col gap-6 px-4 py-8 lg:px-6">
+      <div className="relative z-10 mx-auto flex w-full max-w-[1080px] flex-1 flex-col gap-6 pb-[calc(2rem+env(safe-area-inset-bottom,0px))] pl-[max(1rem,env(safe-area-inset-left,0px))] pr-[max(1rem,env(safe-area-inset-right,0px))] pt-6 sm:pt-8 lg:px-6">
         <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
           <div>
             <button
               type="button"
               onClick={() => setShowLiveOnly(false)}
-              className="mb-2 inline-flex items-center gap-1.5 text-[12.5px] font-medium text-[#828794] transition-colors hover:text-[#f5f6f8] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#638cff]"
+              className="mb-1 -ml-2 inline-flex min-h-[44px] select-none items-center gap-1.5 rounded-[6px] px-2 text-[12.5px] font-medium text-[#828794] transition-[color,background-color,transform] duration-150 hover:text-[#f5f6f8] active:scale-[0.98] active:bg-white/[0.04] active:text-[#f5f6f8] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#638cff] sm:mb-2 sm:min-h-[32px]"
             >
               <ArrowUp size={14} className="-rotate-90" />
               <span>Back to Benchmarks</span>
@@ -214,7 +214,7 @@ export function BenchmarksView() {
             type="button"
             onClick={() => void handleRunLive()}
             disabled={running}
-            className="inline-flex h-[36px] shrink-0 items-center gap-2 rounded-[8px] bg-[#0007cd] px-4 text-[13px] font-medium text-[#f5f6f8] transition-colors hover:bg-[#1422e8] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#638cff] disabled:opacity-50"
+            className="inline-flex min-h-[44px] shrink-0 select-none items-center justify-center gap-2 self-start rounded-[8px] bg-[#0007cd] px-4 text-[13px] font-medium text-[#f5f6f8] transition-[background-color,transform] duration-150 hover:bg-[#1422e8] active:scale-[0.98] active:bg-[#0005a3] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#638cff] disabled:opacity-50 sm:h-[36px] sm:min-h-[36px] sm:self-auto"
           >
             <Play size={14} weight="fill" />
             {running ? "Running 5 scenarios…" : "Run again"}
@@ -254,7 +254,7 @@ export function BenchmarksView() {
                       type="button"
                       aria-expanded={isOpen}
                       onClick={() => setExpandedLiveId(isOpen ? null : c.expected_plan)}
-                      className="flex w-full flex-col gap-2 px-1 py-3.5 text-left transition-colors hover:bg-white/[0.025] focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#638cff] md:flex-row md:items-center md:justify-between md:gap-6"
+                      className="flex min-h-[44px] w-full select-none flex-col gap-2 px-1 py-3.5 text-left transition-colors hover:bg-white/[0.025] active:bg-white/[0.05] focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#638cff] md:flex-row md:items-center md:justify-between md:gap-6"
                     >
                       <div className="min-w-0 flex-1">
                         <p className="text-[11.5px] text-[#828794]">
@@ -264,9 +264,9 @@ export function BenchmarksView() {
                             {matched ? "" : " (differs from expected)"}
                           </span>
                         </p>
-                        <p className="mt-1 text-[13.5px] leading-snug text-[#f5f6f8]">{c.query}</p>
+                        <p className="mt-1 break-words [overflow-wrap:anywhere] text-[13.5px] leading-snug text-[#f5f6f8]">{c.query}</p>
                       </div>
-                      <div className="font-mono-tabular flex shrink-0 items-center gap-5 text-[12px] text-[#a6aab4]">
+                      <div className="font-mono-tabular flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1 text-[12px] text-[#a6aab4] md:gap-5">
                         <span>{c.wall_ms.toFixed(0)} ms</span>
                         <span>
                           {c.llm_calls} call{c.llm_calls === 1 ? "" : "s"}
@@ -282,23 +282,23 @@ export function BenchmarksView() {
 
                     {isOpen && (
                       <div className="space-y-4 border-t border-[#181a1f] px-1 py-4 text-[13px]">
-                        <p className="max-w-[72ch] leading-relaxed text-[#a6aab4]">
+                        <p className="max-w-[72ch] break-words leading-relaxed text-[#a6aab4]">
                           <span className="text-[#d2d6df]">What this tests:</span> {c.purpose}
                         </p>
                         <div>
                           <p className="text-[12px] text-[#828794]">Answer</p>
-                          <p className="mt-1 max-w-[72ch] leading-[1.6] text-[#eceef2]">{c.answer}</p>
+                          <p className="mt-1 max-w-[72ch] break-words [overflow-wrap:anywhere] leading-[1.6] text-[#eceef2]">{c.answer}</p>
                         </div>
                         <dl className="font-mono-tabular grid max-w-[640px] grid-cols-2 gap-x-6 gap-y-1.5 text-[12px] sm:grid-cols-3">
-                          <div><dt className="text-[#6d7280]">Stop reason</dt><dd className="text-[#d2d6df]">{c.stop_reason}</dd></div>
-                          <div><dt className="text-[#6d7280]">Tokens</dt><dd className="text-[#d2d6df]">{c.total_tokens}</dd></div>
-                          <div><dt className="text-[#6d7280]">Cost</dt><dd className="text-[#d2d6df]">${c.total_equiv_usd.toFixed(5)}</dd></div>
-                          <div><dt className="text-[#6d7280]">Verified</dt><dd className="text-[#d2d6df]">{c.verified ? "Yes" : "No"}</dd></div>
-                          <div><dt className="text-[#6d7280]">Escalated</dt><dd className="text-[#d2d6df]">{c.escalated ? "Yes" : "No"}</dd></div>
-                          <div><dt className="text-[#6d7280]">Router skipped</dt><dd className="text-[#d2d6df]">{c.skipped_clef ? "Yes" : "No"}</dd></div>
+                          <div className="min-w-0"><dt className="text-[#6d7280]">Stop reason</dt><dd className="break-words [overflow-wrap:anywhere] text-[#d2d6df]">{c.stop_reason}</dd></div>
+                          <div className="min-w-0"><dt className="text-[#6d7280]">Tokens</dt><dd className="text-[#d2d6df]">{c.total_tokens}</dd></div>
+                          <div className="min-w-0"><dt className="text-[#6d7280]">Cost</dt><dd className="text-[#d2d6df]">${c.total_equiv_usd.toFixed(5)}</dd></div>
+                          <div className="min-w-0"><dt className="text-[#6d7280]">Verified</dt><dd className="text-[#d2d6df]">{c.verified ? "Yes" : "No"}</dd></div>
+                          <div className="min-w-0"><dt className="text-[#6d7280]">Escalated</dt><dd className="text-[#d2d6df]">{c.escalated ? "Yes" : "No"}</dd></div>
+                          <div className="min-w-0"><dt className="text-[#6d7280]">Router skipped</dt><dd className="text-[#d2d6df]">{c.skipped_clef ? "Yes" : "No"}</dd></div>
                         </dl>
                         {c.citations.length > 0 && (
-                          <p className="max-w-[72ch] text-[12.5px] text-[#a6aab4]">
+                          <p className="max-w-[72ch] break-words [overflow-wrap:anywhere] text-[12.5px] text-[#a6aab4]">
                             <span className="text-[#d2d6df]">Sources:</span> {c.citations.join(" · ")}
                           </p>
                         )}
@@ -307,7 +307,7 @@ export function BenchmarksView() {
                             <p className="text-[12px] text-[#828794]">Model calls</p>
                             <ul className="font-mono-tabular mt-1 space-y-1 text-[12px] text-[#a6aab4]">
                               {c.calls.map((call, i) => (
-                                <li key={i}>
+                                <li key={i} className="break-words [overflow-wrap:anywhere]">
                                   {call.role} · {call.model.split("/").pop()} · {call.wall_ms.toFixed(0)} ms{call.ok ? "" : " · failed"}
                                 </li>
                               ))}
@@ -329,7 +329,7 @@ export function BenchmarksView() {
   }
 
   return (
-    <div className="relative z-10 mx-auto flex w-full max-w-[1080px] flex-1 flex-col gap-6 px-4 py-8 lg:px-6">
+    <div className="relative z-10 mx-auto flex w-full max-w-[1080px] flex-1 flex-col gap-6 pb-[calc(2rem+env(safe-area-inset-bottom,0px))] pl-[max(1rem,env(safe-area-inset-left,0px))] pr-[max(1rem,env(safe-area-inset-right,0px))] pt-6 sm:pt-8 lg:px-6">
       <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-start">
         <div>
           <h1 className="text-[22px] font-medium tracking-[-0.02em] text-[#f5f6f8]">Benchmarks & Reliability</h1>
@@ -342,7 +342,7 @@ export function BenchmarksView() {
           type="button"
           onClick={() => void handleRunLive()}
           disabled={running}
-          className="inline-flex h-[36px] shrink-0 items-center gap-2 rounded-[8px] bg-[#0007cd] px-4 text-[13px] font-medium text-[#f5f6f8] transition-colors hover:bg-[#1422e8] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#638cff] disabled:opacity-50"
+          className="inline-flex min-h-[44px] shrink-0 select-none items-center justify-center gap-2 self-start rounded-[8px] bg-[#0007cd] px-4 text-[13px] font-medium text-[#f5f6f8] transition-[background-color,transform] duration-150 hover:bg-[#1422e8] active:scale-[0.98] active:bg-[#0005a3] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#638cff] disabled:opacity-50 sm:h-[36px] sm:min-h-[36px] sm:self-auto"
         >
           <Play size={14} weight="fill" />
           <span>Live 5-scenario run</span>
@@ -350,7 +350,7 @@ export function BenchmarksView() {
       </div>
 
       {/* Segmented control: Pipeline Benchmarks & Embedding Gates */}
-      <div className="-mx-1 overflow-x-auto px-1">
+      <div className="-mx-4 overflow-x-auto overscroll-x-contain px-4 sm:-mx-1 sm:px-1">
         <div
           role="tablist"
           aria-label="Benchmark sections"
@@ -369,8 +369,8 @@ export function BenchmarksView() {
                 tabIndex={active ? 0 : -1}
                 onClick={() => setActiveTab(tab.id)}
                 onKeyDown={(e) => onTabKeyDown(e, idx)}
-                className={`h-[30px] whitespace-nowrap rounded-[6px] px-3.5 text-[13px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#638cff] ${
-                  active ? "bg-[#21242b] text-[#f5f6f8]" : "text-[#828794] hover:text-[#f5f6f8]"
+                className={`min-h-[44px] select-none whitespace-nowrap rounded-[6px] px-3.5 text-[13px] font-medium transition-[color,background-color,transform] duration-150 active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#638cff] sm:h-[30px] sm:min-h-[30px] ${
+                  active ? "bg-[#21242b] text-[#f5f6f8]" : "text-[#828794] hover:text-[#f5f6f8] active:bg-white/[0.04]"
                 }`}
               >
                 {tab.label}
@@ -399,17 +399,18 @@ export function BenchmarksView() {
 
             {summaries ? (
               <div className="space-y-2.5">
-                <div className="overflow-x-auto border-y border-[#1f222a]">
-                  <table className="w-full text-left text-[13px]">
+                <p className="text-[11px] text-[#6d7280] sm:hidden">Swipe table horizontally →</p>
+                <div className="overflow-x-auto overscroll-x-contain border-y border-[#1f222a]">
+                  <table className="w-full min-w-[560px] text-left text-[13px]">
                     <thead className="text-[12px] text-[#828794]">
                       <tr>
-                        <th scope="col" className="py-2.5 pr-4 font-medium">Pipeline</th>
-                        <th scope="col" className="px-3 py-2.5 text-right font-medium">Accuracy</th>
-                        <th scope="col" className="px-3 py-2.5 text-right font-medium">Under 2s</th>
-                        <th scope="col" className="px-3 py-2.5 text-right font-medium">Mean</th>
-                        <th scope="col" className="px-3 py-2.5 text-right font-medium">p95</th>
-                        <th scope="col" className="px-3 py-2.5 text-right font-medium">Avg tokens</th>
-                        <th scope="col" className="py-2.5 pl-3 text-right font-medium">Incurred cost</th>
+                        <th scope="col" className="whitespace-nowrap py-2.5 pr-4 font-medium">Pipeline</th>
+                        <th scope="col" className="whitespace-nowrap px-2.5 py-2.5 text-right font-medium sm:px-3">Accuracy</th>
+                        <th scope="col" className="whitespace-nowrap px-2.5 py-2.5 text-right font-medium sm:px-3">Under 2s</th>
+                        <th scope="col" className="whitespace-nowrap px-2.5 py-2.5 text-right font-medium sm:px-3">Mean</th>
+                        <th scope="col" className="whitespace-nowrap px-2.5 py-2.5 text-right font-medium sm:px-3">p95</th>
+                        <th scope="col" className="whitespace-nowrap px-2.5 py-2.5 text-right font-medium sm:px-3">Avg tokens</th>
+                        <th scope="col" className="whitespace-nowrap py-2.5 pl-2.5 text-right font-medium sm:pl-3">Incurred cost</th>
                       </tr>
                     </thead>
                     <tbody className="font-mono-tabular divide-y divide-[#181a1f]">
@@ -419,14 +420,14 @@ export function BenchmarksView() {
                             <span className={row.highlight ? "font-semibold text-[#f5f6f8]" : "text-[#d2d6df]"}>{row.label}</span>
                             <span className="mt-0.5 block text-[11.5px] text-[#6d7280]">{row.sub}</span>
                           </td>
-                          <td className={`px-3 py-3 text-right ${row.highlight ? "font-semibold text-[#f5f6f8]" : "text-[#d2d6df]"}`}>
+                          <td className={`whitespace-nowrap px-2.5 py-3 text-right sm:px-3 ${row.highlight ? "font-semibold text-[#f5f6f8]" : "text-[#d2d6df]"}`}>
                             {row.data ? `${row.data.accuracy_pct}%` : "—"}
                           </td>
-                          <td className="px-3 py-3 text-right text-[#d2d6df]">{row.data ? `${row.data.under_2s_pct}%` : "—"}</td>
-                          <td className="px-3 py-3 text-right text-[#d2d6df]">{fmtMs(row.data?.mean_ms)}</td>
-                          <td className="px-3 py-3 text-right text-[#d2d6df]">{fmtMs(row.data?.p95_ms)}</td>
-                          <td className="px-3 py-3 text-right text-[#d2d6df]">{row.data?.avg_tokens ?? "—"}</td>
-                          <td className="py-3 pl-3 text-right text-[#d2d6df]">
+                          <td className="whitespace-nowrap px-2.5 py-3 text-right text-[#d2d6df] sm:px-3">{row.data ? `${row.data.under_2s_pct}%` : "—"}</td>
+                          <td className="whitespace-nowrap px-2.5 py-3 text-right text-[#d2d6df] sm:px-3">{fmtMs(row.data?.mean_ms)}</td>
+                          <td className="whitespace-nowrap px-2.5 py-3 text-right text-[#d2d6df] sm:px-3">{fmtMs(row.data?.p95_ms)}</td>
+                          <td className="whitespace-nowrap px-2.5 py-3 text-right text-[#d2d6df] sm:px-3">{row.data?.avg_tokens ?? "—"}</td>
+                          <td className="whitespace-nowrap py-3 pl-2.5 text-right text-[#d2d6df] sm:pl-3">
                             {row.data && typeof row.data.total_cost_usd === "number"
                               ? `$${row.data.total_cost_usd.toFixed(5)}`
                               : "—"}
@@ -447,46 +448,60 @@ export function BenchmarksView() {
 
                 {pipelineLive.categories && pipelineLive.categories.length > 0 && (
                   <div className="pt-3">
-                    <div className="mb-2 flex items-baseline justify-between gap-2">
+                    <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2">
                       <h3 className="text-[13px] font-medium text-[#f5f6f8]">Breakdown by production category</h3>
-                      <span className="text-[11.5px] text-[#6d7280]">Click a category to inspect its queries</span>
+                      <span className="text-[11.5px] text-[#6d7280]">Select a category to inspect its queries</span>
                     </div>
-                    <div className="overflow-x-auto border-y border-[#1f222a]">
-                      <table className="w-full text-left text-[12.5px]">
+                    <p className="mb-1.5 text-[11px] text-[#6d7280] sm:hidden">Swipe table horizontally →</p>
+                    <div className="overflow-x-auto overscroll-x-contain border-y border-[#1f222a]">
+                      <table className="w-full min-w-[520px] text-left text-[12.5px]">
                         <thead className="text-[11.5px] text-[#828794]">
                           <tr>
-                            <th scope="col" className="py-2 pr-4 font-medium">Category</th>
-                            <th scope="col" className="px-3 py-2 text-right font-medium">Queries</th>
-                            <th scope="col" className="px-3 py-2 text-right font-medium">Always-Small</th>
-                            <th scope="col" className="px-3 py-2 text-right font-medium">Always-Large</th>
-                            <th scope="col" className="px-3 py-2 text-right font-medium">KAIRO Adaptive</th>
-                            <th scope="col" className="py-2 pl-3 text-right font-medium">KAIRO cost</th>
+                            <th scope="col" className="whitespace-nowrap py-2 pr-4 font-medium">Category</th>
+                            <th scope="col" className="whitespace-nowrap px-2.5 py-2 text-right font-medium sm:px-3">Queries</th>
+                            <th scope="col" className="whitespace-nowrap px-2.5 py-2 text-right font-medium sm:px-3">Always-Small</th>
+                            <th scope="col" className="whitespace-nowrap px-2.5 py-2 text-right font-medium sm:px-3">Always-Large</th>
+                            <th scope="col" className="whitespace-nowrap px-2.5 py-2 text-right font-medium sm:px-3">KAIRO Adaptive</th>
+                            <th scope="col" className="whitespace-nowrap py-2 pl-2.5 text-right font-medium sm:pl-3">KAIRO cost</th>
                           </tr>
                         </thead>
                         <tbody className="font-mono-tabular divide-y divide-[#181a1f]">
-                          {pipelineLive.categories.map((cat) => (
-                            <tr
-                              key={cat.category}
-                              onClick={() => {
-                                setSelectedCategory(cat.category);
-                                setShowTestedQueries(true);
-                              }}
-                              className="cursor-pointer transition-colors hover:bg-white/[0.03]"
-                            >
-                              <td className="py-2.5 pr-4 font-sans text-[#d2d6df]">{cat.category}</td>
-                              <td className="px-3 py-2.5 text-right text-[#828794]">{cat.n}</td>
-                              <td className="px-3 py-2.5 text-right text-[#a6aab4]">
-                                {cat.small_passed}/{cat.n}
-                              </td>
-                              <td className="px-3 py-2.5 text-right text-[#a6aab4]">
-                                {cat.large_passed}/{cat.n}
-                              </td>
-                              <td className="px-3 py-2.5 text-right font-medium text-[#f5f6f8]">
-                                {cat.kairo_passed}/{cat.n}
-                              </td>
-                              <td className="py-2.5 pl-3 text-right text-[#d2d6df]">${cat.kairo_cost_usd.toFixed(5)}</td>
-                            </tr>
-                          ))}
+                          {pipelineLive.categories.map((cat) => {
+                            const openCat = () => {
+                              setSelectedCategory(cat.category);
+                              setShowTestedQueries(true);
+                            };
+                            return (
+                              <tr
+                                key={cat.category}
+                                role="button"
+                                tabIndex={0}
+                                onClick={openCat}
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter" || e.key === " ") {
+                                    e.preventDefault();
+                                    openCat();
+                                  }
+                                }}
+                                className="cursor-pointer transition-colors hover:bg-white/[0.03] active:bg-white/[0.06] focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#638cff]"
+                              >
+                                <td className="whitespace-nowrap py-3 pr-4 font-sans text-[#d2d6df] underline-offset-2 sm:py-2.5">
+                                  {cat.category}
+                                </td>
+                                <td className="whitespace-nowrap px-2.5 py-3 text-right text-[#828794] sm:px-3 sm:py-2.5">{cat.n}</td>
+                                <td className="whitespace-nowrap px-2.5 py-3 text-right text-[#a6aab4] sm:px-3 sm:py-2.5">
+                                  {cat.small_passed}/{cat.n}
+                                </td>
+                                <td className="whitespace-nowrap px-2.5 py-3 text-right text-[#a6aab4] sm:px-3 sm:py-2.5">
+                                  {cat.large_passed}/{cat.n}
+                                </td>
+                                <td className="whitespace-nowrap px-2.5 py-3 text-right font-medium text-[#f5f6f8] sm:px-3 sm:py-2.5">
+                                  {cat.kairo_passed}/{cat.n}
+                                </td>
+                                <td className="whitespace-nowrap py-3 pl-2.5 text-right text-[#d2d6df] sm:pl-3 sm:py-2.5">${cat.kairo_cost_usd.toFixed(5)}</td>
+                              </tr>
+                            );
+                          })}
                         </tbody>
                       </table>
                     </div>
@@ -506,7 +521,7 @@ export function BenchmarksView() {
                 aria-expanded={showTestedQueries}
                 aria-controls="pipeline-tested-queries"
                 onClick={() => setShowTestedQueries((v) => !v)}
-                className="flex w-full items-center justify-between gap-4 px-2 py-3 text-left transition-colors hover:bg-white/[0.025] focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#638cff]"
+                className="flex min-h-[44px] w-full select-none items-center justify-between gap-4 px-2 py-3 text-left transition-colors hover:bg-white/[0.025] active:bg-white/[0.05] focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#638cff]"
               >
                 <div className="flex flex-wrap items-baseline gap-2.5">
                   <span className="text-[13.5px] font-medium text-[#f5f6f8]">
@@ -514,7 +529,7 @@ export function BenchmarksView() {
                   </span>
                   <span className="text-[12px] text-[#828794]">
                     {showTestedQueries
-                      ? "Click to collapse"
+                      ? "Collapse"
                       : "Inspect all prompts and side-by-side answers"}
                   </span>
                 </div>
@@ -535,7 +550,7 @@ export function BenchmarksView() {
                     </p>
                   ) : (
                     <>
-                      <div className="flex flex-wrap items-center gap-1.5 border-b border-[#181a1f] px-2 py-2.5">
+                      <div className="flex snap-x snap-mandatory scroll-px-2 items-center gap-1.5 overflow-x-auto overscroll-x-contain border-b border-[#181a1f] px-2 py-2 sm:flex-wrap sm:overflow-visible sm:py-2.5">
                         {categoryList.map((cat) => {
                           const count =
                             cat === "All" ? testedQueries.length : testedQueries.filter((q) => q.category === cat).length;
@@ -545,10 +560,10 @@ export function BenchmarksView() {
                               key={cat}
                               type="button"
                               onClick={() => setSelectedCategory(cat)}
-                              className={`rounded-[6px] px-2.5 py-1 text-[11.5px] font-medium transition-colors ${
+                              className={`min-h-[44px] shrink-0 snap-start select-none whitespace-nowrap rounded-[6px] px-3 py-1 text-[12px] font-medium transition-[color,background-color,transform] duration-150 active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#638cff] sm:min-h-[30px] sm:px-2.5 sm:text-[11.5px] ${
                                 active
                                   ? "bg-[#21242b] text-[#f5f6f8]"
-                                  : "text-[#828794] hover:bg-white/[0.03] hover:text-[#d2d6df]"
+                                  : "text-[#828794] hover:bg-white/[0.03] hover:text-[#d2d6df] active:bg-white/[0.06]"
                               }`}
                             >
                               {cat} <span className="font-mono-tabular text-[#6d7280]">({count})</span>
@@ -566,23 +581,23 @@ export function BenchmarksView() {
                               aria-expanded={isOpen}
                               aria-controls={`bench-q-${row.id}`}
                               onClick={() => setExpandedQueryId(isOpen ? null : row.id)}
-                              className="flex w-full flex-col gap-3 px-2 py-3.5 text-left transition-colors hover:bg-white/[0.025] focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#638cff] md:flex-row md:items-center md:justify-between md:gap-6"
+                              className="flex min-h-[44px] w-full select-none flex-col gap-3 px-2 py-3.5 text-left transition-colors hover:bg-white/[0.025] active:bg-white/[0.05] focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#638cff] md:flex-row md:items-center md:justify-between md:gap-6"
                             >
                               <div className="min-w-0 flex-1">
                                 <p className="text-[11.5px] text-[#828794]">
                                   <span className="font-mono-tabular">{row.id}</span> · {row.category} ·{" "}
                                   <span className="text-[#a6aab4]">{getPlanLabel(row.kairo.plan as ExecutionPlan)}</span>
                                 </p>
-                                <p className="mt-1 text-[13.5px] leading-snug text-[#f5f6f8]">{row.query}</p>
+                                <p className="mt-1 break-words [overflow-wrap:anywhere] text-[13.5px] leading-snug text-[#f5f6f8]">{row.query}</p>
                               </div>
 
-                              <div className="flex shrink-0 items-center gap-5">
+                              <div className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-2 sm:gap-5">
                                 {[
                                   { label: "Small", ok: row.always_small.passed },
                                   { label: "Large", ok: row.always_large.passed },
                                   { label: "KAIRO", ok: row.kairo.passed },
                                 ].map((v) => (
-                                  <span key={v.label} className="flex w-[64px] flex-col gap-0.5">
+                                  <span key={v.label} className="flex w-[60px] flex-col gap-0.5 sm:w-[64px]">
                                     <span className="text-[10.5px] text-[#6d7280]">{v.label}</span>
                                     <Verdict passed={v.ok} />
                                   </span>
@@ -597,7 +612,7 @@ export function BenchmarksView() {
 
                             {isOpen && (
                               <div id={`bench-q-${row.id}`} className="border-t border-[#181a1f] px-2 py-4">
-                                <p className="max-w-[72ch] pb-4 text-[12.5px] leading-relaxed text-[#a6aab4]">
+                                <p className="max-w-[72ch] break-words pb-4 text-[12.5px] leading-relaxed text-[#a6aab4]">
                                   <span className="text-[#d2d6df]">Expected:</span> {row.expected}
                                 </p>
                                 <div className="grid gap-5 lg:grid-cols-3 lg:gap-0 lg:divide-x lg:divide-[#1f222a]">
@@ -606,8 +621,8 @@ export function BenchmarksView() {
                                     { name: "Always-Large", r: row.always_large, strong: false },
                                     { name: "KAIRO Adaptive", r: row.kairo, strong: true },
                                   ].map(({ name, r, strong }, i) => (
-                                    <div key={name} className={i > 0 ? "lg:pl-5" : "lg:pr-5"}>
-                                      <div className="flex items-baseline justify-between gap-3">
+                                    <div key={name} className={i > 0 ? "min-w-0 lg:pl-5" : "min-w-0 lg:pr-5"}>
+                                      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5">
                                         <span className={`text-[12.5px] font-medium ${strong ? "text-[#f5f6f8]" : "text-[#a6aab4]"}`}>
                                           {name}
                                         </span>
@@ -618,7 +633,7 @@ export function BenchmarksView() {
                                       <div className="mt-1">
                                         <Verdict passed={r.passed} />
                                       </div>
-                                      <p className={`mt-2 max-w-[48ch] text-[13px] leading-[1.6] ${strong ? "text-[#eceef2]" : "text-[#a6aab4]"}`}>
+                                      <p className={`mt-2 max-w-[48ch] break-words [overflow-wrap:anywhere] text-[13px] leading-[1.6] ${strong ? "text-[#eceef2]" : "text-[#a6aab4]"}`}>
                                         {r.answer}
                                       </p>
                                     </div>
@@ -641,7 +656,7 @@ export function BenchmarksView() {
         {/* EMBEDDING GATES */}
         {activeTab === "gates" && (
           <div className="space-y-8">
-            <div className="max-w-[72ch] space-y-3 text-[13.5px] leading-[1.65] text-[#a6aab4]">
+            <div className="max-w-[72ch] space-y-3 break-words text-[13.5px] leading-[1.65] text-[#a6aab4]">
               <p>
                 Both gates are INT8 ONNX classifiers on <span className="font-mono-tabular text-[#d2d6df]">bge-small-en-v1.5</span>{" "}
                 (384-dimension embeddings). They run on CPU, in parallel, during Stage 1 — before any cloud model is called.
@@ -681,29 +696,30 @@ export function BenchmarksView() {
                   { title: "Instant fast-path gate", subtitle: "kairo-embed-simple-gate", data: simpleGate },
                   { title: "Live web-intent gate", subtitle: "kairo-embed-web-gate", data: webGate },
                 ].map(({ title, subtitle, data }, idx) => (
-                  <div key={title} className={idx === 0 ? "lg:pr-8" : "lg:pl-8"}>
-                    <div className="flex items-baseline justify-between gap-3">
-                      <div>
+                  <div key={title} className={idx === 0 ? "min-w-0 lg:pr-8" : "min-w-0 lg:pl-8"}>
+                    <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+                      <div className="min-w-0">
                         <h3 className="text-[14px] font-semibold text-[#f5f6f8]">{title}</h3>
-                        <p className="font-mono-tabular text-[11.5px] text-[#828794]">{subtitle}</p>
+                        <p className="font-mono-tabular break-words text-[11.5px] text-[#828794]">{subtitle}</p>
                       </div>
                       {data && (
-                        <p className="font-mono-tabular text-[11.5px] text-[#828794]">
+                        <p className="font-mono-tabular shrink-0 text-[11.5px] text-[#828794]">
                           {data.size_mb} MB · threshold {data.threshold}
                         </p>
                       )}
                     </div>
 
-                    <div className="mt-3 overflow-x-auto">
-                      <table className="w-full text-left text-[12.5px]">
+                    <p className="mt-2.5 text-[11px] text-[#6d7280] sm:hidden">Swipe table horizontally →</p>
+                    <div className="mt-1.5 overflow-x-auto overscroll-x-contain sm:mt-3">
+                      <table className="w-full min-w-[430px] text-left text-[12.5px]">
                         <thead className="text-[11.5px] text-[#828794]">
                           <tr>
-                            <th scope="col" className="py-1.5 pr-2 font-medium">Dataset</th>
-                            <th scope="col" className="px-2 py-1.5 text-right font-medium">N</th>
-                            <th scope="col" className="px-2 py-1.5 text-right font-medium">Acc</th>
-                            <th scope="col" className="px-2 py-1.5 text-right font-medium">F1</th>
-                            <th scope="col" className="px-2 py-1.5 text-right font-medium">AUC</th>
-                            <th scope="col" className="py-1.5 pl-2 text-right font-medium">CPU p50 / p95</th>
+                            <th scope="col" className="whitespace-nowrap py-1.5 pr-2 font-medium">Dataset</th>
+                            <th scope="col" className="whitespace-nowrap px-2 py-1.5 text-right font-medium">N</th>
+                            <th scope="col" className="whitespace-nowrap px-2 py-1.5 text-right font-medium">Acc</th>
+                            <th scope="col" className="whitespace-nowrap px-2 py-1.5 text-right font-medium">F1</th>
+                            <th scope="col" className="whitespace-nowrap px-2 py-1.5 text-right font-medium">AUC</th>
+                            <th scope="col" className="whitespace-nowrap py-1.5 pl-2 text-right font-medium">CPU p50 / p95</th>
                           </tr>
                         </thead>
                         <tbody className="font-mono-tabular divide-y divide-[#181a1f]">
@@ -715,12 +731,12 @@ export function BenchmarksView() {
                             .filter((x): x is { label: string; s: GateSplitMetrics } => Boolean(x.s))
                             .map(({ label, s }) => (
                               <tr key={label}>
-                                <td className="py-2 pr-2 font-sans text-[#d2d6df]">{label}</td>
-                                <td className="px-2 py-2 text-right text-[#828794]">{s.n}</td>
-                                <td className="px-2 py-2 text-right text-[#f5f6f8]">{s.acc.toFixed(1)}%</td>
-                                <td className="px-2 py-2 text-right text-[#f5f6f8]">{s.f1.toFixed(1)}%</td>
-                                <td className="px-2 py-2 text-right text-[#f5f6f8]">{s.auc.toFixed(3)}</td>
-                                <td className="py-2 pl-2 text-right text-[#a6aab4]">
+                                <td className="whitespace-nowrap py-2 pr-2 font-sans text-[#d2d6df]">{label}</td>
+                                <td className="whitespace-nowrap px-2 py-2 text-right text-[#828794]">{s.n}</td>
+                                <td className="whitespace-nowrap px-2 py-2 text-right text-[#f5f6f8]">{s.acc.toFixed(1)}%</td>
+                                <td className="whitespace-nowrap px-2 py-2 text-right text-[#f5f6f8]">{s.f1.toFixed(1)}%</td>
+                                <td className="whitespace-nowrap px-2 py-2 text-right text-[#f5f6f8]">{s.auc.toFixed(3)}</td>
+                                <td className="whitespace-nowrap py-2 pl-2 text-right text-[#a6aab4]">
                                   {s.cpu_p50_ms.toFixed(1)} / {s.cpu_p95_ms.toFixed(1)} ms
                                 </td>
                               </tr>

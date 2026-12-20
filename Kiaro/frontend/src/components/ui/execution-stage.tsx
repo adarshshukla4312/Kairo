@@ -100,8 +100,10 @@ export function ExecutionStageHeader({
     <CollapsiblePrimitive.Trigger
       disabled={!hasDetails}
       className={cn(
-        "group flex w-full items-start gap-3 rounded-[6px] px-2 py-2 text-left transition-colors focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#638cff]",
-        hasDetails ? "cursor-pointer hover:bg-white/[0.035]" : "cursor-default",
+        "group flex min-h-[44px] w-full items-start gap-3 rounded-[6px] px-2 py-2.5 text-left transition-colors focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#638cff] [@media(pointer:fine)]:min-h-0 [@media(pointer:fine)]:py-2",
+        hasDetails
+          ? "cursor-pointer select-none hover:bg-white/[0.035] active:bg-white/[0.06]"
+          : "cursor-default",
         className
       )}
     >
@@ -112,21 +114,25 @@ export function ExecutionStageHeader({
 
       <div className="min-w-0 flex-1">
         <div className="flex items-baseline justify-between gap-3">
-          <span className="text-[13px] font-medium leading-snug text-[#f5f6f8]">{title}</span>
+          <span className="min-w-0 break-words [overflow-wrap:anywhere] text-[13px] font-medium leading-snug text-[#f5f6f8]">
+            {title}
+          </span>
           {typeof durationMs === "number" && (
             <span className="font-mono-tabular shrink-0 text-[11px] text-[#828794]">
               {durationMs === 0 ? "0 ms" : `${durationMs.toFixed(0)} ms`}
             </span>
           )}
         </div>
-        <div className={cn("mt-0.5 text-[12px]", verdictColor[outcome])}>{verdict}</div>
+        <div className={cn("mt-0.5 break-words [overflow-wrap:anywhere] text-[12px]", verdictColor[outcome])}>
+          {verdict}
+        </div>
       </div>
 
       {hasDetails && (
         <CaretDown
           size={12}
           className={cn(
-            "mt-[5px] shrink-0 text-[#5a5e68] transition-transform duration-200 group-hover:text-[#a6aab4]",
+            "mt-[5px] shrink-0 text-[#5a5e68] transition-transform duration-200 group-hover:text-[#a6aab4] group-active:text-[#f5f6f8]",
             isOpen && "rotate-180"
           )}
         />
@@ -145,11 +151,11 @@ export function ExecutionStageContent({
   return (
     <CollapsiblePrimitive.Content
       className={cn(
-        "overflow-hidden data-[state=closed]:animate-collapsible-up data-[state=open]:animate-collapsible-down",
+        "overflow-hidden data-[state=closed]:animate-collapsible-up data-[state=open]:animate-collapsible-down motion-reduce:animate-none",
         className
       )}
     >
-      <div className="ml-[19px] space-y-2 pb-2.5 pr-2 pt-1 text-[12.5px] leading-relaxed text-[#a6aab4]">
+      <div className="ml-[19px] space-y-2 break-words [overflow-wrap:anywhere] pb-2.5 pr-2 pt-1 text-[12.5px] leading-relaxed text-[#a6aab4]">
         {children}
       </div>
     </CollapsiblePrimitive.Content>
@@ -166,11 +172,11 @@ export function ExecutionStageMetricRow({
   highlight?: "good" | "warn" | "bad";
 }) {
   return (
-    <div className="flex items-center justify-between gap-3 py-0.5">
+    <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5 py-0.5">
       <span className="text-[#828794]">{label}</span>
       <span
         className={cn(
-          "font-mono-tabular text-right text-[12px]",
+          "font-mono-tabular min-w-0 break-words [overflow-wrap:anywhere] text-right text-[12px]",
           highlight === "good"
             ? "text-[#33d17a]"
             : highlight === "warn"
@@ -194,7 +200,7 @@ export function ParallelStageGroup({
   children: React.ReactNode;
 }) {
   return (
-    <div className="ml-[11px] border-l border-[#252832] pl-3.5 pb-1.5 pt-0.5">
+    <div className="ml-[11px] min-w-0 border-l border-[#252832] pb-1.5 pl-3.5 pt-0.5">
       {label && (
         <div className="mb-1 px-2 text-[11px] font-medium text-[#638cff]">{label}</div>
       )}

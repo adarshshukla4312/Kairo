@@ -194,8 +194,8 @@ export const TraceSpanRow = React.memo(function TraceSpanRow({
       data-selected={selected ? "true" : undefined}
       style={{ "--p": 1 } as React.CSSProperties}
       className={cn(
-        "group/row relative flex h-[var(--row)] items-center px-[var(--pad)] transition-colors duration-150",
-        "hover:bg-white/[0.025] data-[selected=true]:bg-[#1b1f2a] data-[state=running]:bg-[#171b24]"
+        "group/row relative flex min-h-[44px] items-center px-[var(--pad)] transition-colors duration-150 [@media(pointer:fine)]:h-[var(--row)] [@media(pointer:fine)]:min-h-0",
+        "hover:bg-white/[0.025] active:bg-white/[0.05] data-[selected=true]:bg-[#1b1f2a] data-[state=running]:bg-[#171b24]"
       )}
     >
       {/* Vertical hierarchy hairlines for nested children */}
@@ -219,7 +219,7 @@ export const TraceSpanRow = React.memo(function TraceSpanRow({
         aria-label={`${span.label}, ${span.detail ?? span.kind ?? "step"}, ${formatMs(span.dur)}${
           span.attempt != null && span.attempt > 1 ? `, attempt ${span.attempt}` : ""
         }`}
-        className="flex w-[var(--gutter)] shrink-0 cursor-pointer items-center gap-2 rounded-[6px] py-1 pr-2 text-left outline-none focus-visible:ring-2 focus-visible:ring-[#638cff]"
+        className="flex min-h-[44px] w-[var(--gutter)] shrink-0 cursor-pointer select-none items-center gap-2 rounded-[6px] py-1 pr-2 text-left outline-none active:bg-white/[0.05] focus-visible:ring-2 focus-visible:ring-[#638cff] [@media(pointer:fine)]:min-h-0"
         style={{ paddingLeft: `${span.depth * 12 + 4}px` }}
       >
         <Icon
@@ -266,7 +266,7 @@ export const TraceSpanRow = React.memo(function TraceSpanRow({
       {/* Monochrome outcome label + aligned duration */}
       <div
         onClick={() => onSelect(span)}
-        className="flex w-[var(--meta)] shrink-0 cursor-pointer items-center justify-end gap-2 pl-2 transition-opacity duration-150 group-data-[state=queued]/row:opacity-0"
+        className="flex min-h-[44px] w-[var(--meta)] shrink-0 cursor-pointer select-none items-center justify-end gap-2 pl-2 transition-opacity duration-150 active:opacity-75 group-data-[state=queued]/row:opacity-0 [@media(pointer:fine)]:min-h-0"
       >
         {isError && <AlertCircle aria-hidden="true" className="size-3.5 shrink-0 text-[#ff5555]" />}
         <span
@@ -564,6 +564,67 @@ export function AgentTrace({
     if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
   };
 
+  // On touch, allow vertical scroll over the waterfall bars; only scrub horizontally or select tapped row
+  const scrubOriginRef = React.useRef<{ id: number; x: number; y: number; active: boolean } | null>(null);
+  const onOverlayPointerDown = (e: React.PointerEvent<HTMLElement>) => {
+    if (e.pointerType === "mouse") {
+      onScrubDown(e);
+      return;
+    }
+    scrubOriginRef.current = { id: e.pointerId, x: e.clientX, y: e.clientY, active: false };
+  };
+  const onOverlayPointerMove = (e: React.PointerEvent<HTMLElement>) => {
+    if (e.pointerType === "mouse") {
+      onScrubMove(e);
+      return;
+    }
+    const origin = scrubOriginRef.current;
+    if (!origin || origin.id !== e.pointerId) return;
+    if (origin.active) {
+      scrubFrom(e.clientX, e.currentTarget);
+      return;
+    }
+    const dx = Math.abs(e.clientX - origin.x);
+    const dy = Math.abs(e.clientY - origin.y);
+    if (dy > 8 && dy > dx) {
+      scrubOriginRef.current = null;
+      return;
+    }
+    if (dx > 6 && dx > dy) {
+      origin.active = true;
+      e.currentTarget.setPointerCapture(e.pointerId);
+      scrubFrom(e.clientX, e.currentTarget);
+    }
+  };
+  const onOverlayPointerUp = (e: React.PointerEvent<HTMLElement>) => {
+    if (e.pointerType === "mouse") {
+      onScrubUp(e);
+      return;
+    }
+    const origin = scrubOriginRef.current;
+    scrubOriginRef.current = null;
+    if (!origin || origin.id !== e.pointerId) return;
+    if (origin.active) {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
+      return;
+    }
+    // Clean tap on a waterfall bar: select the matching row so touch users can inspect it
+    const hitRow = rowsRef.current.find((row) => {
+      if (!row) return false;
+      const rect = row.el.getBoundingClientRect();
+      return e.clientY >= rect.top && e.clientY <= rect.bottom;
+    });
+    if (hitRow) {
+      selectSpan(hitRow.span);
+    } else {
+      scrubFrom(e.clientX, e.currentTarget);
+    }
+  };
+  const onOverlayPointerCancel = (e: React.PointerEvent<HTMLElement>) => {
+    scrubOriginRef.current = null;
+    onScrubUp(e);
+  };
+
   const onRailKeyDown = (e: React.KeyboardEvent) => {
     const step = total / 50;
     const delta: Record<string, number> = {
@@ -650,8 +711,8 @@ export function AgentTrace({
       <div
         className={cn(
           "relative",
-          "[--gutter:124px] [--meta:3.75rem]",
-          "@xs/trace:[--gutter:152px] @xs/trace:[--meta:5rem]",
+          "[--gutter:116px] [--meta:4.5rem]",
+          "@xs/trace:[--gutter:140px] @xs/trace:[--meta:5rem]",
           "@md/trace:[--gutter:var(--label-w)] @md/trace:[--meta:9rem]"
         )}
       >
@@ -661,6 +722,7 @@ export function AgentTrace({
             onPointerDown={onScrubDown}
             onPointerMove={onScrubMove}
             onPointerUp={onScrubUp}
+            onPointerCancel={onScrubUp}
             className="relative h-6 cursor-ew-resize touch-none border-b border-[#1b1d24] select-none @max-sm/trace:hidden"
           >
             <div className={cn(trackBox, "inset-y-0")}>
@@ -718,16 +780,17 @@ export function AgentTrace({
 
           <div
             data-slot="trace-scrub"
-            onPointerDown={onScrubDown}
-            onPointerMove={onScrubMove}
-            onPointerUp={onScrubUp}
-            className={cn(trackBox, "inset-y-0 cursor-ew-resize touch-none select-none")}
+            onPointerDown={onOverlayPointerDown}
+            onPointerMove={onOverlayPointerMove}
+            onPointerUp={onOverlayPointerUp}
+            onPointerCancel={onOverlayPointerCancel}
+            className={cn(trackBox, "inset-y-0 cursor-ew-resize touch-pan-y select-none")}
           />
         </div>
       </div>
 
       {showTransport && (
-        <div className="flex items-center gap-2.5 border-t border-[#1d2028] bg-[#111216] px-3 py-2">
+        <div className="flex items-center gap-2 border-t border-[#1d2028] bg-[#111216] px-2.5 py-2 sm:gap-2.5 sm:px-3">
           <button
             type="button"
             data-slot="cta-primary"
@@ -735,8 +798,8 @@ export function AgentTrace({
             aria-label={playing ? "Pause timeline replay" : "Replay execution timeline"}
             title={playing ? "Pause replay" : "Replay execution timeline"}
             className={cn(
-              "relative flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-full bg-[#0007cd] text-[#f5f6f8]",
-              "transition-colors duration-150 outline-none hover:bg-[#1422e8] focus-visible:ring-2 focus-visible:ring-[#638cff] focus-visible:ring-offset-2 focus-visible:ring-offset-[#111216] active:bg-[#0005a3]",
+              "relative flex size-8 shrink-0 cursor-pointer select-none items-center justify-center rounded-full bg-[#0007cd] text-[#f5f6f8]",
+              "transition-[background-color,transform] duration-150 outline-none hover:bg-[#1422e8] active:scale-[0.94] active:bg-[#0005a3] focus-visible:ring-2 focus-visible:ring-[#638cff] focus-visible:ring-offset-2 focus-visible:ring-offset-[#111216]",
               "before:absolute before:-inset-1.5 before:content-['']"
             )}
           >
@@ -759,8 +822,9 @@ export function AgentTrace({
             onPointerDown={onScrubDown}
             onPointerMove={onScrubMove}
             onPointerUp={onScrubUp}
+            onPointerCancel={onScrubUp}
             onKeyDown={onRailKeyDown}
-            className="relative h-8 flex-1 cursor-ew-resize touch-none rounded-md outline-none select-none focus-visible:ring-2 focus-visible:ring-[#638cff]"
+            className="relative h-11 flex-1 cursor-ew-resize touch-none rounded-md outline-none select-none focus-visible:ring-2 focus-visible:ring-[#638cff] [@media(pointer:fine)]:h-8"
           >
             <div className="absolute inset-x-1.5 top-1/2 h-1 -translate-y-1/2 overflow-hidden rounded-full bg-white/[0.1]">
               <div
@@ -781,7 +845,7 @@ export function AgentTrace({
               type="button"
               onClick={() => setPlaybackSpeed((s) => (s === 0.5 ? 1 : s === 1 ? 0.25 : 0.5))}
               title="Toggle replay playback speed"
-              className="font-mono-tabular shrink-0 rounded-[6px] border border-[#262932] bg-[#181a1f] px-1.5 py-0.5 text-[10.5px] text-[#a6aab4] transition-colors hover:border-[#363b47] hover:text-[#f5f6f8] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#638cff]"
+              className="font-mono-tabular relative shrink-0 select-none rounded-[6px] border border-[#262932] bg-[#181a1f] px-2 py-1.5 text-[11px] text-[#a6aab4] transition-[border-color,color,transform] duration-150 before:absolute before:-inset-1.5 before:content-[''] hover:border-[#363b47] hover:text-[#f5f6f8] active:scale-[0.95] active:border-[#638cff]/50 active:text-[#f5f6f8] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#638cff] [@media(pointer:fine)]:px-1.5 [@media(pointer:fine)]:py-0.5 [@media(pointer:fine)]:text-[10.5px] [@media(pointer:fine)]:before:hidden"
             >
               {playbackSpeed}×
             </button>
@@ -789,7 +853,7 @@ export function AgentTrace({
 
           <span
             ref={clockRef}
-            className="font-mono-tabular w-[6.5rem] shrink-0 text-right text-[11px] text-[#828794]"
+            className="font-mono-tabular w-auto shrink-0 text-right text-[10.5px] text-[#828794] sm:w-[6.5rem] sm:text-[11px]"
           />
         </div>
       )}

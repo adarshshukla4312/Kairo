@@ -86,7 +86,7 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
   const [audioBands, setAudioBands] = useState<number[]>([0.2, 0.3, 0.25, 0.2, 0.15]);
   const [mobileOrbFirst, setMobileOrbFirst] = useState(
-    typeof window !== "undefined" ? window.innerWidth < 768 : false
+    typeof window !== "undefined" ? window.matchMedia("(max-width: 767px)").matches : false
   );
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -129,12 +129,13 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
   }, []);
 
   useEffect(() => {
-    const onResize = () => {
-      if (window.innerWidth >= 768) setMobileOrbFirst(false);
+    const mql = window.matchMedia("(max-width: 767px)");
+    const onChange = (e: MediaQueryListEvent) => {
+      if (!e.matches) setMobileOrbFirst(false);
     };
-    window.addEventListener("resize", onResize);
+    mql.addEventListener("change", onChange);
     return () => {
-      window.removeEventListener("resize", onResize);
+      mql.removeEventListener("change", onChange);
       if (noticeTimerRef.current) window.clearTimeout(noticeTimerRef.current);
     };
   }, []);
@@ -198,7 +199,7 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
     const blob = new Blob(chunks, { type: recMimeRef.current || "audio/webm" });
     if (elapsedMs < 260 || blob.size < 600) {
       capturedFrameRef.current = null;
-      showNotice("Hold Space while speaking, then release");
+      showNotice("Speak a bit longer, then release or tap Stop");
       return;
     }
 
@@ -250,6 +251,13 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
     audioChunksRef.current = [];
 
     try {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        captureActiveRef.current = false;
+        listeningModeRef.current = "none";
+        setListeningMode("none");
+        showNotice("Microphone requires HTTPS or localhost");
+        return;
+      }
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       if (!captureActiveRef.current || captureTokenRef.current !== token) {
         stream.getTracks().forEach((t) => t.stop());
@@ -275,7 +283,9 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
       };
       rec.start();
 
-      const ctx = new AudioContext();
+      const AudioCtx =
+        window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const ctx = new AudioCtx();
       audioCtxRef.current = ctx;
       await ctx.resume().catch(() => undefined);
       const src = ctx.createMediaStreamSource(stream);
@@ -353,15 +363,34 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
       spaceHeldRef.current = false;
       void stopVoiceRef.current(true);
     };
+    const onVisibilityChange = () => {
+      // Stop active mic/cam immediately if user backgrounds app or locks phone
+      if (document.hidden && captureActiveRef.current) {
+        spaceHeldRef.current = false;
+        void stopVoiceRef.current(false);
+      }
+    };
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onKeyUp);
     window.addEventListener("blur", onBlur);
+    document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
       window.removeEventListener("blur", onBlur);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
     };
   }, []);
+
+  // Dismiss attachment lightbox with Escape
+  useEffect(() => {
+    if (!lightboxUrl) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setLightboxUrl(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [lightboxUrl]);
 
   const handleAttachFiles = async (files: FileList | null) => {
     if (!files?.length) return;
@@ -443,10 +472,10 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
   const isUploading = attachments.some((a) => a.uploading);
 
   const dockWidthClass = isRunning || isVoicePill
-    ? "w-[min(360px,calc(100vw-32px))]"
+    ? "w-full max-w-[360px]"
     : expanded
-    ? "w-[min(500px,calc(100vw-32px))]"
-    : "w-[min(390px,calc(100vw-32px))]";
+    ? "w-full max-w-[500px]"
+    : "w-full max-w-[390px]";
 
   return (
     <div className={`pointer-events-none relative flex w-full flex-col items-center pt-4 ${isVoicePill ? "z-[60]" : ""}`}>
@@ -460,12 +489,12 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
               void stopVoiceCapture(false);
             }
           }}
-          className="pointer-events-auto fixed inset-0 z-40 bg-black/55 backdrop-blur-[6px] transition-opacity duration-200"
+          className="pointer-events-auto fixed inset-0 z-40 touch-none overscroll-none bg-black/55 backdrop-blur-[6px] transition-opacity duration-200 motion-reduce:transition-none"
         />
       )}
 
       <div
-        className={`pointer-events-auto relative flex flex-col items-center transition-[width] duration-300 ease-out ${
+        className={`pointer-events-auto relative flex flex-col items-center transition-[width] duration-300 ease-out motion-reduce:transition-none ${
           isVoicePill ? "z-50" : ""
         } ${mobileOrbFirst && !isRunning && !isVoicePill && !hideRestingOrb ? "w-[180px]" : dockWidthClass}`}
       >
@@ -509,43 +538,50 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
           <div className="relative z-20 flex w-full flex-col items-center">
             {/* Sliding Attachment Tray */}
             {!isVoicePill && expanded && attachments.length > 0 && (
-              <div className="flex h-[68px] w-[min(476px,calc(100vw-48px))] items-center gap-2.5 rounded-t-[16px] border border-b-0 border-white/10 bg-[#141518] px-3">
+              <div className="flex h-[76px] w-[calc(100%-24px)] max-w-[476px] items-center gap-3 overflow-x-auto overscroll-x-contain rounded-t-[16px] border border-b-0 border-white/10 bg-[#141518] px-3.5 pt-1">
                 {attachments.map((att) => (
                   <div
                     key={att.id}
-                    className={`group relative h-[48px] w-[48px] overflow-hidden rounded-[8px] border ${
+                    className={`group relative h-[48px] w-[48px] shrink-0 rounded-[8px] border ${
                       att.error ? "border-[#ff5555]" : "border-white/15"
                     }`}
                   >
-                    <img
-                      src={att.previewUrl}
-                      alt={att.name}
+                    <button
+                      type="button"
                       onClick={() => setLightboxUrl(att.previewUrl)}
-                      className={`h-full w-full cursor-pointer object-cover ${att.uploading ? "opacity-55" : ""}`}
-                    />
-                    {att.uploading && (
-                      <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/50 text-[9px] font-medium text-[#f5f6f8]">
-                        ...
-                      </div>
-                    )}
-                    {att.error && (
-                      <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-[#2e1214]/80 text-[9px] font-medium text-[#ff5555]">
-                        Err
-                      </div>
-                    )}
-                    {att.kb && !att.uploading && !att.error && (
-                      <span className="font-mono-tabular pointer-events-none absolute bottom-0 inset-x-0 bg-black/65 text-center text-[8.5px] leading-tight text-[#d2d6df]">
-                        {att.kb}KB
-                      </span>
-                    )}
+                      aria-label={`Preview ${att.name}`}
+                      className="relative h-full w-full touch-manipulation select-none overflow-hidden rounded-[7px] transition-transform duration-100 active:scale-[0.96] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#638cff]"
+                    >
+                      <img
+                        src={att.previewUrl}
+                        alt={att.name}
+                        className={`h-full w-full object-cover ${att.uploading ? "opacity-55" : ""}`}
+                      />
+                      {att.uploading && (
+                        <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/50 text-[9px] font-medium text-[#f5f6f8]">
+                          ...
+                        </div>
+                      )}
+                      {att.error && (
+                        <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-[#2e1214]/80 text-[9px] font-medium text-[#ff5555]">
+                          Err
+                        </div>
+                      )}
+                      {att.kb && !att.uploading && !att.error && (
+                        <span className="font-mono-tabular pointer-events-none absolute inset-x-0 bottom-0 bg-black/65 text-center text-[8.5px] leading-tight text-[#d2d6df]">
+                          {att.kb}KB
+                        </span>
+                      )}
+                    </button>
                     <button
                       type="button"
                       onClick={() => {
                         setAttachments((prev) => prev.filter((x) => x.id !== att.id));
                       }}
-                      className="absolute right-0.5 top-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-black/75 text-white opacity-0 transition-opacity group-hover:opacity-100"
+                      aria-label={`Remove ${att.name}`}
+                      className="absolute -right-2 -top-2 z-10 flex h-6 w-6 touch-manipulation select-none items-center justify-center rounded-full border border-white/20 bg-[#141518] text-white opacity-100 transition-[opacity,background-color,transform] duration-100 before:absolute before:-inset-2.5 before:content-[''] active:scale-[0.92] active:bg-[#2e1214] focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#638cff] [@media(hover:hover)_and_(pointer:fine)]:opacity-0 [@media(hover:hover)_and_(pointer:fine)]:group-hover:opacity-100 [@media(hover:hover)_and_(pointer:fine)]:hover:bg-[#2e1214]"
                     >
-                      <X size={10} />
+                      <X size={11} weight="bold" />
                     </button>
                   </div>
                 ))}
@@ -561,70 +597,113 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
               }}
               className={`kairo-dock-bar relative flex w-full flex-col justify-between overflow-hidden ${
                 isVoicePill
-                  ? "h-[46px] justify-center rounded-[23px] px-4 py-0"
+                  ? "h-[48px] justify-center rounded-[24px] px-4 py-0"
                   : expanded
-                  ? "is-expanded min-h-[112px] rounded-[22px] px-4 py-3"
-                  : "h-[52px] cursor-text rounded-[26px] px-4 py-2"
+                  ? "is-expanded min-h-[118px] rounded-[22px] px-4 py-3"
+                  : "h-[54px] cursor-text rounded-[27px] px-4 py-2"
               }`}
             >
               {isTranscribing ? (
                 <div className="flex h-full items-center justify-between gap-2.5">
                   <div className="flex items-center gap-2.5">
-                    <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-[#638cff]" />
+                    <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-[#638cff] motion-reduce:animate-none" />
                     <span className="text-[13px] font-medium text-[#f5f6f8]">Transcribing voice...</span>
                   </div>
                 </div>
               ) : listeningMode !== "none" ? (
-                <div className="flex h-full items-center justify-between gap-2.5">
-                  <div className="flex items-center gap-2.5">
-                    <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-[#ff5555]" />
-                    <span className="text-[13px] font-medium text-[#f5f6f8]">
-                      {listeningMode === "video" ? "Listening + Live Cam..." : "Listening — release Space to send"}
+                <div className="flex h-full items-center justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <span className="h-2.5 w-2.5 shrink-0 animate-pulse rounded-full bg-[#ff5555] motion-reduce:animate-none" />
+                    <span className="truncate text-[13px] font-medium text-[#f5f6f8]">
+                      {listeningMode === "video" ? (
+                        "Listening + Live Cam..."
+                      ) : (
+                        <>
+                          <span className="hidden [@media(hover:hover)_and_(pointer:fine)]:inline">
+                            Listening — release Space to send
+                          </span>
+                          <span className="inline [@media(hover:hover)_and_(pointer:fine)]:hidden">
+                            Listening — tap Stop to send
+                          </span>
+                        </>
+                      )}
                     </span>
                   </div>
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      e.currentTarget.blur();
-                      spaceHeldRef.current = false;
-                      void stopVoiceCapture(true);
-                    }}
-                    className="flex h-[32px] w-[32px] shrink-0 items-center justify-center rounded-full bg-[#ff5555] text-[#f5f6f8] transition-transform active:scale-95"
-                    title="Finish speaking"
-                  >
-                    <Stop weight="fill" size={14} />
-                  </button>
+                  <div className="flex shrink-0 items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        e.currentTarget.blur();
+                        spaceHeldRef.current = false;
+                        void stopVoiceCapture(false);
+                      }}
+                      aria-label="Cancel voice recording"
+                      title="Cancel"
+                      className="relative flex h-[36px] w-[36px] shrink-0 touch-manipulation select-none items-center justify-center rounded-full bg-[#21242c] text-[#a6aab4] transition-[background-color,color,transform] duration-100 ease-out before:absolute before:-inset-1 before:content-[''] active:scale-[0.94] active:text-[#f5f6f8] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#638cff] [@media(hover:hover)_and_(pointer:fine)]:hover:text-[#f5f6f8]"
+                    >
+                      <X size={15} />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        e.currentTarget.blur();
+                        spaceHeldRef.current = false;
+                        void stopVoiceCapture(true);
+                      }}
+                      aria-label="Finish speaking and send"
+                      title="Finish speaking"
+                      className="relative flex h-[36px] w-[36px] shrink-0 touch-manipulation select-none items-center justify-center rounded-full bg-[#ff5555] text-[#f5f6f8] transition-transform duration-100 ease-out before:absolute before:-inset-1 before:content-[''] active:scale-[0.94] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#638cff]"
+                    >
+                      <Stop weight="fill" size={14} />
+                    </button>
+                  </div>
                 </div>
               ) : !expanded ? (
                 <div className="flex h-full items-center justify-between gap-2">
                   <span className="truncate pl-1 text-[13.5px] text-[#828794]">
-                    {videoArmed ? "Video armed — hold Space or tap Mic" : "Ask Kairo anything..."}
+                    {videoArmed ? (
+                      <>
+                        <span className="hidden [@media(hover:hover)_and_(pointer:fine)]:inline">
+                          Video armed — hold Space or tap Mic
+                        </span>
+                        <span className="inline [@media(hover:hover)_and_(pointer:fine)]:hidden">
+                          Video armed — tap Mic to talk
+                        </span>
+                      </>
+                    ) : (
+                      "Ask Kairo anything..."
+                    )}
                   </span>
-                  <div className="flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
+                  <div className="flex shrink-0 items-center gap-2" onClick={(e) => e.stopPropagation()}>
                     <button
                       type="button"
                       onClick={(e) => {
                         e.currentTarget.blur();
                         setVideoArmed((v) => !v);
                       }}
+                      aria-label={videoArmed ? "Disarm live camera" : "Arm live camera for voice"}
+                      aria-pressed={videoArmed}
                       title={videoArmed ? "Disarm camera" : "Arm live camera for voice"}
-                      className={`flex h-[34px] w-[34px] items-center justify-center rounded-full transition-colors ${
+                      className={`relative flex h-[36px] w-[36px] touch-manipulation select-none items-center justify-center rounded-full transition-[background-color,color,transform] duration-100 ease-out before:absolute before:-inset-1 before:content-[''] active:scale-[0.94] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#638cff] ${
                         videoArmed
                           ? "bg-[#f5f6f8] text-[#0f0f0f]"
-                          : "bg-[#21242c] text-[#a6aab4] hover:text-[#f5f6f8]"
+                          : "bg-[#21242c] text-[#a6aab4] [@media(hover:hover)_and_(pointer:fine)]:hover:text-[#f5f6f8]"
                       }`}
                     >
                       <VideoCamera size={16} weight={videoArmed ? "fill" : "regular"} />
                     </button>
                     <button
                       type="button"
+                      onContextMenu={(e) => e.preventDefault()}
                       onClick={(e) => {
                         e.currentTarget.blur();
                         void startVoiceCapture();
                       }}
+                      aria-label="Start voice input"
                       title="Voice input (or hold Space)"
-                      className="flex h-[34px] w-[34px] items-center justify-center rounded-full bg-[#0007cd] text-[#f5f6f8] transition-colors hover:bg-[#1422e8] active:bg-[#0005a3]"
+                      className="relative flex h-[36px] w-[36px] touch-manipulation select-none items-center justify-center rounded-full bg-[#0007cd] text-[#f5f6f8] transition-[background-color,transform] duration-100 ease-out before:absolute before:-inset-1 before:content-[''] active:scale-[0.94] active:bg-[#0005a3] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#638cff] [@media(hover:hover)_and_(pointer:fine)]:hover:bg-[#1422e8]"
                     >
                       <Microphone size={16} />
                     </button>
@@ -636,9 +715,10 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
                     ref={textareaRef}
                     value={text}
                     rows={2}
+                    enterKeyHint="send"
                     onChange={(e) => setText(e.target.value)}
                     onKeyDown={(e) => {
-                      if (e.key === "Enter" && !e.shiftKey) {
+                      if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                         e.preventDefault();
                         handleSendText();
                       } else if (e.key === "Escape" && !text.trim() && attachments.length === 0) {
@@ -648,9 +728,9 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
                     placeholder={
                       videoArmed
                         ? "Video armed — tap Mic to talk live, or type here..."
-                        : "Ask Kairo anything... (Enter to send, hold Space for voice)"
+                        : "Ask Kairo anything..."
                     }
-                    className="w-full resize-none bg-transparent text-[14px] leading-relaxed text-[#f5f6f8] placeholder-[#828794] focus:outline-none"
+                    className="max-h-[38dvh] w-full resize-none overflow-y-auto overscroll-contain bg-transparent text-[16px] leading-relaxed text-[#f5f6f8] placeholder-[#828794] focus:outline-none [@media(hover:hover)_and_(pointer:fine)]:text-[14px]"
                   />
 
                   <div className="mt-2 flex items-center justify-between">
@@ -658,10 +738,11 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
                       <button
                         type="button"
                         onClick={() => fileInputRef.current?.click()}
+                        aria-label="Attach image"
                         title="Attach image"
-                        className="flex h-7 w-7 items-center justify-center rounded-full bg-[#21242c] text-[#a6aab4] transition-colors hover:text-[#f5f6f8]"
+                        className="relative flex h-9 w-9 touch-manipulation select-none items-center justify-center rounded-full bg-[#21242c] text-[#a6aab4] transition-[background-color,color,transform] duration-100 ease-out before:absolute before:-inset-1 before:content-[''] active:scale-[0.94] active:text-[#f5f6f8] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#638cff] [@media(hover:hover)_and_(pointer:fine)]:hover:text-[#f5f6f8]"
                       >
-                        <Plus size={15} />
+                        <Plus size={16} />
                       </button>
                       <span
                         title="Automatic adaptive routing"
@@ -672,18 +753,20 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
                       </span>
                     </div>
 
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex items-center gap-2">
                       <button
                         type="button"
                         onClick={(e) => {
                           e.currentTarget.blur();
                           setVideoArmed((v) => !v);
                         }}
+                        aria-label={videoArmed ? "Disarm live camera" : "Arm live camera for voice"}
+                        aria-pressed={videoArmed}
                         title={videoArmed ? "Disarm camera" : "Arm live camera for voice"}
-                        className={`flex h-[34px] w-[34px] items-center justify-center rounded-full transition-colors ${
+                        className={`relative flex h-[36px] w-[36px] touch-manipulation select-none items-center justify-center rounded-full transition-[background-color,color,transform] duration-100 ease-out before:absolute before:-inset-1 before:content-[''] active:scale-[0.94] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#638cff] ${
                           videoArmed
                             ? "bg-[#f5f6f8] text-[#0f0f0f]"
-                            : "bg-[#21242c] text-[#a6aab4] hover:text-[#f5f6f8]"
+                            : "bg-[#21242c] text-[#a6aab4] [@media(hover:hover)_and_(pointer:fine)]:hover:text-[#f5f6f8]"
                         }`}
                       >
                         <VideoCamera size={16} weight={videoArmed ? "fill" : "regular"} />
@@ -693,20 +776,23 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
                           type="button"
                           onClick={handleSendText}
                           disabled={isUploading}
+                          aria-label={isUploading ? "Uploading image" : "Send message"}
                           title={isUploading ? "Uploading image..." : "Send"}
-                          className="flex h-[34px] w-[34px] items-center justify-center rounded-full bg-[#0007cd] text-[#f5f6f8] transition-colors hover:bg-[#1422e8] active:bg-[#0005a3] disabled:opacity-45"
+                          className="relative flex h-[36px] w-[36px] touch-manipulation select-none items-center justify-center rounded-full bg-[#0007cd] text-[#f5f6f8] transition-[background-color,transform] duration-100 ease-out before:absolute before:-inset-1 before:content-[''] active:scale-[0.94] active:bg-[#0005a3] disabled:opacity-45 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#638cff] [@media(hover:hover)_and_(pointer:fine)]:hover:bg-[#1422e8]"
                         >
                           <ArrowUp size={16} weight="bold" />
                         </button>
                       ) : (
                         <button
                           type="button"
+                          onContextMenu={(e) => e.preventDefault()}
                           onClick={(e) => {
                             e.currentTarget.blur();
                             void startVoiceCapture();
                           }}
+                          aria-label="Start voice input"
                           title="Voice input (or hold Space)"
-                          className="flex h-[34px] w-[34px] items-center justify-center rounded-full bg-[#0007cd] text-[#f5f6f8] transition-colors hover:bg-[#1422e8] active:bg-[#0005a3]"
+                          className="relative flex h-[36px] w-[36px] touch-manipulation select-none items-center justify-center rounded-full bg-[#0007cd] text-[#f5f6f8] transition-[background-color,transform] duration-100 ease-out before:absolute before:-inset-1 before:content-[''] active:scale-[0.94] active:bg-[#0005a3] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#638cff] [@media(hover:hover)_and_(pointer:fine)]:hover:bg-[#1422e8]"
                         >
                           <Microphone size={16} />
                         </button>
@@ -721,16 +807,29 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
       </div>
 
       {voiceNotice ? (
-        <p className="relative z-50 mt-2.5 text-[12px] text-[#f5f6f8]" role="status" aria-live="polite">
+        <p className="relative z-50 mt-2.5 text-center text-[12px] text-[#f5f6f8]" role="status" aria-live="polite">
           {voiceNotice}
         </p>
       ) : !isRunning && !isVoicePill ? (
         <p className="mt-2.5 flex items-center justify-center gap-1.5 text-[12px] text-[#a6aab4]">
-          <span>Hold</span>
-          <kbd className="font-mono-tabular rounded-[5px] border border-white/22 bg-[#1a1c22] px-1.5 py-0.5 text-[11px] font-medium leading-none text-[#f5f6f8]">
-            Space
-          </kbd>
-          <span>{videoArmed ? "for voice + live camera search" : "to use voice search"}</span>
+          {mobileOrbFirst && !hideRestingOrb ? (
+            <span>
+              {videoArmed ? "Tap to type · Hold orb for voice + cam" : "Tap to type · Hold orb to speak"}
+            </span>
+          ) : (
+            <>
+              <span className="hidden items-center gap-1.5 [@media(hover:hover)_and_(pointer:fine)]:flex">
+                <span>Hold</span>
+                <kbd className="font-mono-tabular rounded-[5px] border border-white/22 bg-[#1a1c22] px-1.5 py-0.5 text-[11px] font-medium leading-none text-[#f5f6f8]">
+                  Space
+                </kbd>
+                <span>{videoArmed ? "for voice + live camera search" : "to use voice search"}</span>
+              </span>
+              <span className="inline [@media(hover:hover)_and_(pointer:fine)]:hidden">
+                {videoArmed ? "Tap Mic for voice + live camera" : "Tap Mic to speak · Hold orb for voice"}
+              </span>
+            </>
+          )}
         </p>
       ) : null}
 
@@ -748,10 +847,29 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
 
       {lightboxUrl && (
         <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Attachment preview"
           onClick={() => setLightboxUrl(null)}
-          className="pointer-events-auto fixed inset-0 z-[70] flex items-center justify-center bg-black/80 p-6"
+          className="pointer-events-auto fixed inset-0 z-[70] flex items-center justify-center overscroll-contain bg-black/85 p-[max(1.25rem,env(safe-area-inset-top))] pb-[max(1.25rem,env(safe-area-inset-bottom))]"
         >
-          <img src={lightboxUrl} alt="Attachment preview" className="max-h-[80vh] max-w-[90vw] rounded-xl border border-white/15" />
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              setLightboxUrl(null);
+            }}
+            aria-label="Close preview"
+            className="fixed right-[max(1rem,env(safe-area-inset-right))] top-[max(1rem,env(safe-area-inset-top))] z-10 flex h-11 w-11 touch-manipulation select-none items-center justify-center rounded-full border border-white/20 bg-[#181a1f]/90 text-[#f5f6f8] transition-[background-color,transform] duration-100 active:scale-[0.94] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#638cff] [@media(hover:hover)_and_(pointer:fine)]:hover:bg-[#21242b]"
+          >
+            <X size={20} />
+          </button>
+          <img
+            src={lightboxUrl}
+            alt="Attachment preview"
+            onClick={(e) => e.stopPropagation()}
+            className="max-h-[82dvh] max-w-[92vw] rounded-xl border border-white/15 object-contain"
+          />
         </div>
       )}
     </div>

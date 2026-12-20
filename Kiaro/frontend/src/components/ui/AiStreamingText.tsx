@@ -59,7 +59,12 @@ export function AiStreamingText({
   }, [text, mode, speed, animate]);
 
   return (
-    <span data-slot="ai-streaming-text" role="status" aria-live="polite" className={className}>
+    <span
+      data-slot="ai-streaming-text"
+      role="status"
+      aria-live="polite"
+      className={`break-words [overflow-wrap:anywhere] ${className}`.trim()}
+    >
       {displayed}
       {!isComplete && (
         <span

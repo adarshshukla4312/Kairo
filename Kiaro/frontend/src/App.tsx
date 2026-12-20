@@ -31,12 +31,14 @@ class ErrorBoundary extends Component<{ children: ReactNode }, { hasError: boole
   render() {
     if (this.state.hasError) {
       return (
-        <div className="flex min-h-screen flex-col items-center justify-center bg-[#0f0f0f] p-6 text-[#f5f6f8]">
-          <p className="text-[15px] font-medium text-[#ff5555]">UI Render Error: {this.state.message}</p>
+        <div className="flex min-h-[100dvh] flex-col items-center justify-center bg-[#0f0f0f] pt-[calc(1.5rem+env(safe-area-inset-top,0px))] pr-[calc(1.5rem+env(safe-area-inset-right,0px))] pb-[calc(1.5rem+env(safe-area-inset-bottom,0px))] pl-[calc(1.5rem+env(safe-area-inset-left,0px))] text-[#f5f6f8]">
+          <p className="max-w-md text-center text-[15px] font-medium break-words text-[#ff5555]">
+            UI Render Error: {this.state.message}
+          </p>
           <button
             type="button"
             onClick={() => this.setState({ hasError: false, message: "" })}
-            className="mt-3 rounded-[8px] bg-[#0007cd] px-4 py-2 text-[13px] font-medium text-[#f5f6f8]"
+            className="mt-4 inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-[8px] bg-[#0007cd] px-5 py-2.5 text-[13px] font-medium text-[#f5f6f8] transition-[background-color,transform] duration-150 hover:bg-[#1422e8] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#638cff] active:scale-[0.97] active:bg-[#0005a3] motion-reduce:transform-none motion-reduce:transition-none"
           >
             Recover
           </button>
@@ -163,12 +165,12 @@ export default function App() {
     .reverse();
 
   const bgDimClass = voiceActive
-    ? "pointer-events-none select-none blur-[5px] opacity-35 transition-all duration-200"
-    : "transition-all duration-200";
+    ? "pointer-events-none select-none blur-[5px] opacity-35 transition-all duration-200 motion-reduce:transition-none"
+    : "transition-all duration-200 motion-reduce:transition-none";
 
   const dagBackdropBlurClass = dagTrace
-    ? "pointer-events-none select-none blur-[6px] scale-[0.992] opacity-55 transition-all duration-250 ease-[cubic-bezier(0.16,1,0.3,1)] motion-reduce:transform-none"
-    : "transition-all duration-200 ease-[cubic-bezier(0.16,1,0.3,1)]";
+    ? "pointer-events-none select-none blur-[6px] scale-[0.992] opacity-55 transition-all duration-250 ease-[cubic-bezier(0.16,1,0.3,1)] motion-reduce:transform-none motion-reduce:transition-none"
+    : "transition-all duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] motion-reduce:transition-none";
 
   return (
     <ErrorBoundary>
@@ -204,83 +206,86 @@ export default function App() {
 
             {isEmpty ? (
               /* Centered Composer-First Welcome with Enlarged Wobbly Kairo Hero */
-              <div className="flex min-w-0 flex-1 flex-col items-center justify-center overflow-y-auto px-4 pb-10 pt-4">
-                {/* Full-size enlarged & wobbly Kairo centered above tagline & search box */}
-                <div
-                  className={`mb-4 flex items-center justify-center transition-all duration-250 ${
-                    voiceActive ? "pointer-events-none scale-90 opacity-0" : "opacity-100"
-                  }`}
-                >
-                  <KairoOrb
-                    mode="hero-home"
-                    positioning="inline"
-                    onClick={() => dockRef.current?.expandComposer()}
-                    onHoldStart={() => dockRef.current?.startVoice()}
-                    onHoldEnd={() => dockRef.current?.stopVoice(true)}
-                  />
-                </div>
+              <div className="flex min-w-0 flex-1 flex-col items-center overflow-y-auto overscroll-y-contain pt-4 pr-[calc(1rem+env(safe-area-inset-right,0px))] pb-[calc(1.5rem+env(safe-area-inset-bottom,0px))] pl-[calc(1rem+env(safe-area-inset-left,0px))] sm:pb-[calc(2.5rem+env(safe-area-inset-bottom,0px))]">
+                {/* my-auto centers vertically when spare height exists and prevents top clipping on short/landscape viewports */}
+                <div className="my-auto flex w-full max-w-[540px] flex-col items-center">
+                  {/* Full-size enlarged & wobbly Kairo centered above tagline & search box */}
+                  <div
+                    className={`mb-3 flex items-center justify-center transition-all duration-250 motion-reduce:transform-none motion-reduce:transition-none sm:mb-4 ${
+                      voiceActive ? "pointer-events-none scale-90 opacity-0" : "opacity-100"
+                    }`}
+                  >
+                    <KairoOrb
+                      mode="hero-home"
+                      positioning="inline"
+                      onClick={() => dockRef.current?.expandComposer()}
+                      onHoldStart={() => dockRef.current?.startVoice()}
+                      onHoldEnd={() => dockRef.current?.stopVoice(true)}
+                    />
+                  </div>
 
-                <h1
-                  className={`mb-6 text-center text-[26px] font-medium tracking-[-0.03em] text-[#f5f6f8] sm:text-[28px] ${bgDimClass}`}
-                >
-                  What can Kairo figure out?
-                </h1>
+                  <h1
+                    className={`mb-4 text-center text-[24px] leading-[1.2] font-medium tracking-[-0.03em] text-[#f5f6f8] sm:mb-6 sm:text-[28px] ${bgDimClass}`}
+                  >
+                    What can Kairo figure out?
+                  </h1>
 
-                <div className="mb-2 w-full max-w-[540px]">
-                  <KairoChatDock
-                    ref={dockRef}
-                    isRunning={isRunning}
-                    stageText={stageText}
-                    hideRestingOrb={true}
-                    onVoiceActiveChange={setVoiceActive}
-                    onAbort={handleAbort}
-                    onSubmit={(p) => void handleSubmit(p)}
-                  />
-                </div>
+                  <div className="mb-2 w-full">
+                    <KairoChatDock
+                      ref={dockRef}
+                      isRunning={isRunning}
+                      stageText={stageText}
+                      hideRestingOrb={true}
+                      onVoiceActiveChange={setVoiceActive}
+                      onAbort={handleAbort}
+                      onSubmit={(p) => void handleSubmit(p)}
+                    />
+                  </div>
 
-                {/* Hairline-divided 3-row interactive prompt list aligned to composer width */}
-                <div
-                  className={`mt-7 w-full max-w-[540px] divide-y divide-white/[0.07] border-y border-white/[0.07] ${bgDimClass}`}
-                >
-                  {PROMPT_SUGGESTIONS.map((item) => (
-                    <button
-                      key={item.tier}
-                      type="button"
-                      disabled={isRunning}
-                      onClick={() => {
-                        setActiveTier(item.tier);
-                        void handleSubmit({ query: item.query, input_mode: "text" });
-                      }}
-                      className="group flex w-full items-center justify-between gap-4 px-2 py-3 text-left transition-colors duration-150 hover:bg-white/[0.03] focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#638cff] disabled:cursor-not-allowed disabled:opacity-45"
-                    >
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-baseline gap-2.5">
-                          <span className="w-[52px] shrink-0 text-[11.5px] font-medium text-[#828794] transition-colors duration-150 group-hover:text-[#638cff]">
-                            {item.tier}
-                          </span>
-                          <span className="truncate text-[13.5px] text-[#d6d9e0] transition-colors duration-150 group-hover:text-[#f5f6f8]">
-                            {item.query}
-                          </span>
+                  {/* Hairline-divided 3-row interactive prompt list aligned to composer width */}
+                  <div
+                    className={`mt-5 w-full divide-y divide-white/[0.07] border-y border-white/[0.07] sm:mt-7 ${bgDimClass}`}
+                  >
+                    {PROMPT_SUGGESTIONS.map((item) => (
+                      <button
+                        key={item.tier}
+                        type="button"
+                        disabled={isRunning}
+                        onClick={() => {
+                          setActiveTier(item.tier);
+                          void handleSubmit({ query: item.query, input_mode: "text" });
+                        }}
+                        className="group flex min-h-[44px] w-full items-center justify-between gap-3 px-2 py-3 text-left transition-[background-color,transform] duration-150 hover:bg-white/[0.03] focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#638cff] active:scale-[0.99] active:bg-white/[0.06] disabled:cursor-not-allowed disabled:opacity-45 motion-reduce:transform-none motion-reduce:transition-none sm:gap-4"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-col gap-0.5 sm:flex-row sm:items-baseline sm:gap-2.5">
+                            <span className="shrink-0 text-[11px] font-medium text-[#828794] transition-colors duration-150 group-hover:text-[#638cff] group-active:text-[#638cff] sm:w-[52px] sm:text-[11.5px]">
+                              {item.tier}
+                            </span>
+                            <span className="line-clamp-2 text-[13.5px] leading-snug text-[#d6d9e0] transition-colors duration-150 group-hover:text-[#f5f6f8] group-active:text-[#f5f6f8] sm:truncate sm:leading-normal">
+                              {item.query}
+                            </span>
+                          </div>
                         </div>
-                      </div>
 
-                      <div className="flex shrink-0 items-center gap-2.5">
-                        <span className="font-mono-tabular hidden text-[11px] text-[#828794] transition-colors duration-150 group-hover:text-[#a6aab4] sm:inline">
-                          {TIER_ROUTE_SHORT[item.tier]}
-                        </span>
-                        <ArrowUp
-                          size={13}
-                          className="rotate-45 text-[#828794] transition-all duration-150 group-hover:translate-x-[1px] group-hover:-translate-y-[1px] group-hover:text-[#f5f6f8]"
-                        />
-                      </div>
-                    </button>
-                  ))}
+                        <div className="flex shrink-0 items-center gap-2.5">
+                          <span className="font-mono-tabular hidden text-[11px] text-[#828794] transition-colors duration-150 group-hover:text-[#a6aab4] sm:inline">
+                            {TIER_ROUTE_SHORT[item.tier]}
+                          </span>
+                          <ArrowUp
+                            size={13}
+                            className="rotate-45 text-[#828794] transition-all duration-150 group-hover:translate-x-[1px] group-hover:-translate-y-[1px] group-hover:text-[#f5f6f8] group-active:text-[#f5f6f8] motion-reduce:transform-none motion-reduce:transition-none"
+                          />
+                        </div>
+                      </button>
+                    ))}
+                  </div>
                 </div>
               </div>
             ) : (
               /* Active Editorial Conversation Stream + Floating Dock with Feathered Fade */
               <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
-                <div className={`flex min-h-0 flex-1 flex-col px-4 ${bgDimClass}`}>
+                <div className={`flex min-h-0 flex-1 flex-col pr-[calc(1rem+env(safe-area-inset-right,0px))] pl-[calc(1rem+env(safe-area-inset-left,0px))] ${bgDimClass}`}>
                   <ConversationStream
                     turns={turns}
                     selectedTraceId={dagTrace?.trace_id ?? null}
@@ -288,7 +293,7 @@ export default function App() {
                   />
                 </div>
 
-                <div className="pointer-events-none absolute inset-x-0 bottom-0 z-20 bg-gradient-to-t from-[#0f0f0f] via-[#0f0f0f]/80 to-transparent px-4 pb-6 pt-20">
+                <div className="pointer-events-none absolute inset-x-0 bottom-0 z-20 bg-gradient-to-t from-[#0f0f0f] via-[#0f0f0f]/80 to-transparent pt-14 pr-[calc(1rem+env(safe-area-inset-right,0px))] pb-[calc(1.25rem+env(safe-area-inset-bottom,0px))] pl-[calc(1rem+env(safe-area-inset-left,0px))] sm:pt-20 sm:pb-[calc(1.5rem+env(safe-area-inset-bottom,0px))]">
                   <KairoChatDock
                     ref={dockRef}
                     isRunning={isRunning}
@@ -307,7 +312,7 @@ export default function App() {
 
         {activeTab === "compare" && (
           <main className="relative z-10 flex min-h-0 flex-1 overflow-hidden">
-            <div className="min-h-0 min-w-0 flex-1 overflow-y-auto">
+            <div className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-y-contain pr-[env(safe-area-inset-right,0px)] pl-[env(safe-area-inset-left,0px)]">
               <CompareView
                 policyMode="auto"
                 selectedTraceId={dagTrace?.trace_id ?? null}
@@ -318,7 +323,7 @@ export default function App() {
         )}
 
         {activeTab === "benchmarks" && (
-          <main className="relative z-10 min-h-0 flex-1 overflow-y-auto">
+          <main className="relative z-10 min-h-0 flex-1 overflow-y-auto overscroll-y-contain pr-[env(safe-area-inset-right,0px)] pl-[env(safe-area-inset-left,0px)]">
             <BenchmarksView />
           </main>
         )}

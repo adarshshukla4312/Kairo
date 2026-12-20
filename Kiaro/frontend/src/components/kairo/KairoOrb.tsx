@@ -209,10 +209,12 @@ export function KairoOrb({
     mode,
     typingGaze,
     hovered: false,
+    pressed: false,
     pulseUntil: 0,
     targetBands: [0, 0, 0, 0, 0],
     holdTimer: 0 as number | undefined,
     didHold: false,
+    activePointerId: null as number | null,
   });
 
   stateRef.current.mode = mode;
@@ -286,9 +288,21 @@ export function KairoOrb({
     let blinkAt = -10000;
     let nextGlance = 700 + Math.random() * 1200;
     let rafId = 0;
-    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    let isVisible = !document.hidden;
+    let needsReducedDraw = true;
+    const reducedMql = window.matchMedia("(prefers-reduced-motion: reduce)");
+    let reduced = reducedMql.matches;
+    const finePointerMql = window.matchMedia("(hover: hover) and (pointer: fine)");
+
+    const onReducedChange = (e: MediaQueryListEvent) => {
+      reduced = e.matches;
+      needsReducedDraw = true;
+    };
+    reducedMql.addEventListener("change", onReducedChange);
 
     const onPointerMove = (e: PointerEvent) => {
+      // Ignore touch/coarse drag moves so scrolling never hijacks eye gaze or wastes battery
+      if (e.pointerType === "touch" || !finePointerMql.matches) return;
       const rect = canvas.getBoundingClientRect();
       if (rect.width <= 0) return;
       const cx = rect.left + rect.width * 0.5;
@@ -301,7 +315,7 @@ export function KairoOrb({
 
     const resize = () => {
       const parent = canvas.parentElement;
-      if (!parent) return;
+      if (!parent) return false;
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
       const w = Math.max(1, Math.floor(parent.clientWidth * dpr));
       const h = Math.max(1, Math.floor(parent.clientHeight * dpr));
@@ -309,12 +323,34 @@ export function KairoOrb({
         canvas.width = w;
         canvas.height = h;
         gl.viewport(0, 0, w, h);
+        needsReducedDraw = true;
+        return true;
       }
+      return false;
     };
     const ro = new ResizeObserver(resize);
     if (canvas.parentElement) ro.observe(canvas.parentElement);
 
+    const onContextLost = (e: Event) => {
+      e.preventDefault();
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    };
+    const onContextRestored = () => {
+      needsReducedDraw = true;
+      if (isVisible && !rafId) {
+        last = performance.now();
+        rafId = requestAnimationFrame(tick);
+      }
+    };
+    canvas.addEventListener("webglcontextlost", onContextLost);
+    canvas.addEventListener("webglcontextrestored", onContextRestored);
+
     const tick = (now: number) => {
+      if (!isVisible) {
+        rafId = 0;
+        return;
+      }
       const dt = Math.min(50, Math.max(0, now - last));
       last = now;
       if (!reduced) clock += dt;
@@ -326,6 +362,12 @@ export function KairoOrb({
       const isHero = st.mode === "hero-home";
       const peekTarget = isPeeking ? 1.0 : 0.0;
       const listenTarget = isListening ? 1.0 : 0.0;
+
+      const prevPeek = peekVal;
+      const prevListen = listenVal;
+      const prevActive = activeVal;
+      const prevLookX = look.x;
+      const prevLookY = look.y;
 
       peekVal += (peekTarget - peekVal) * 0.12;
       listenVal += (listenTarget - listenVal) * 0.11;
@@ -349,23 +391,27 @@ export function KairoOrb({
       activeVal += (desiredActive - activeVal) * (desiredActive > activeVal ? 0.14 : 0.07);
 
       let energySum = 0;
+      let bandDelta = 0;
       for (let i = 0; i < 5; i++) {
+        const prevB = bands[i];
         const tgt = isListening
-          ? st.targetBands[i] || (0.28 + 0.22 * Math.sin(t * (3.0 + i) + i))
+          ? st.targetBands[i] || (reduced ? 0.25 : 0.28 + 0.22 * Math.sin(t * (3.0 + i) + i))
           : 0;
         bands[i] += (tgt - bands[i]) * 0.24;
+        bandDelta += Math.abs(bands[i] - prevB);
         energySum += bands[i];
       }
       const energyVal = energySum / 5;
 
       const steering = now - pointerAt < 2600;
       if (st.mode === "listening-video") {
-        const scanX = Math.sin(t * 0.85) * 0.24 + Math.cos(t * 0.42) * 0.1;
-        const scanY = -0.48 + Math.sin(t * 1.15) * 0.06;
+        const scanX = reduced ? 0 : Math.sin(t * 0.85) * 0.24 + Math.cos(t * 0.42) * 0.1;
+        const scanY = reduced ? -0.45 : -0.48 + Math.sin(t * 1.15) * 0.06;
         look.x += (scanX - look.x) * 0.12;
         look.y += (scanY - look.y) * 0.12;
       } else if (st.typingGaze && !isListening) {
-        look.x += (Math.sin(t * 1.4) * 0.16 - look.x) * 0.12;
+        const typeX = reduced ? 0 : Math.sin(t * 1.4) * 0.16;
+        look.x += (typeX - look.x) * 0.12;
         look.y += (-0.2 - look.y) * 0.12;
       } else {
         if (!steering && !reduced && clock >= nextGlance) {
@@ -386,43 +432,112 @@ export function KairoOrb({
       }
       const bt = (clock - blinkAt) / 1000;
       let blink = 0;
-      if (bt >= 0 && bt < 0.055) blink = bt / 0.055;
-      else if (bt >= 0.055 && bt < 0.095) blink = 1;
-      else if (bt >= 0.095 && bt < 0.18) blink = 1 - (bt - 0.095) / 0.085;
+      if (!reduced) {
+        if (bt >= 0 && bt < 0.055) blink = bt / 0.055;
+        else if (bt >= 0.055 && bt < 0.095) blink = 1;
+        else if (bt >= 0.095 && bt < 0.18) blink = 1 - (bt - 0.095) / 0.085;
+      }
 
       if (!reduced && actorRef.current) {
         const driftAmp = isListening || st.mode === "ducked" ? 0 : isHero ? 1.35 : 1;
         actorRef.current.style.setProperty("--drift-x", `${(Math.sin(t * 0.72) * 3.0 * driftAmp).toFixed(2)}px`);
         actorRef.current.style.setProperty("--drift-y", `${(Math.cos(t * 1.05) * 3.8 * driftAmp).toFixed(2)}px`);
+      } else if (reduced && actorRef.current) {
+        actorRef.current.style.setProperty("--drift-x", "0px");
+        actorRef.current.style.setProperty("--drift-y", "0px");
       }
 
-      resize();
-      gl.clearColor(0, 0, 0, 0);
-      gl.clear(gl.COLOR_BUFFER_BIT);
-      gl.uniform2f(u.res, canvas.width, canvas.height);
-      gl.uniform1f(u.time, reduced ? 0 : t);
-      gl.uniform2f(u.look, look.x, look.y);
-      gl.uniform1f(u.blink, blink);
-      gl.uniform1f(u.peek, peekVal);
-      gl.uniform1f(u.active, activeVal);
-      gl.uniform1f(u.listen, listenVal);
-      gl.uniform1f(u.energy, energyVal);
-      gl.uniform1fv(u.bands, bands);
-      gl.uniform3fv(u.c1, COBALT_PALETTE.c1);
-      gl.uniform3fv(u.c2, COBALT_PALETTE.c2);
-      gl.uniform3fv(u.c3, COBALT_PALETTE.c3);
-      gl.uniform3fv(u.crest, COBALT_PALETTE.crest);
-      gl.uniform3fv(u.eye, COBALT_PALETTE.eye);
-      gl.drawArrays(gl.TRIANGLES, 0, 6);
+      const resized = resize();
+      const uniformsMoved =
+        Math.abs(peekVal - prevPeek) > 0.001 ||
+        Math.abs(listenVal - prevListen) > 0.001 ||
+        Math.abs(activeVal - prevActive) > 0.001 ||
+        Math.abs(look.x - prevLookX) > 0.001 ||
+        Math.abs(look.y - prevLookY) > 0.001 ||
+        bandDelta > 0.002;
+
+      if (!reduced || needsReducedDraw || resized || uniformsMoved) {
+        needsReducedDraw = false;
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.uniform2f(u.res, canvas.width, canvas.height);
+        gl.uniform1f(u.time, reduced ? 0 : t);
+        gl.uniform2f(u.look, look.x, look.y);
+        gl.uniform1f(u.blink, blink);
+        gl.uniform1f(u.peek, peekVal);
+        gl.uniform1f(u.active, activeVal);
+        gl.uniform1f(u.listen, listenVal);
+        gl.uniform1f(u.energy, energyVal);
+        gl.uniform1fv(u.bands, bands);
+        gl.uniform3fv(u.c1, COBALT_PALETTE.c1);
+        gl.uniform3fv(u.c2, COBALT_PALETTE.c2);
+        gl.uniform3fv(u.c3, COBALT_PALETTE.c3);
+        gl.uniform3fv(u.crest, COBALT_PALETTE.crest);
+        gl.uniform3fv(u.eye, COBALT_PALETTE.eye);
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+      }
 
       rafId = requestAnimationFrame(tick);
     };
 
+    const onVisibilityChange = () => {
+      isVisible = !document.hidden;
+      if (isVisible && !rafId) {
+        last = performance.now();
+        rafId = requestAnimationFrame(tick);
+      } else if (!isVisible && rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+
     rafId = requestAnimationFrame(tick);
     return () => {
       cancelAnimationFrame(rafId);
+      reducedMql.removeEventListener("change", onReducedChange);
       window.removeEventListener("pointermove", onPointerMove);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      canvas.removeEventListener("webglcontextlost", onContextLost);
+      canvas.removeEventListener("webglcontextrestored", onContextRestored);
       ro.disconnect();
+      gl.deleteBuffer(buf);
+      gl.deleteShader(vs);
+      gl.deleteShader(fs);
+      gl.deleteProgram(prog);
+    };
+  }, []);
+
+  // Clear any pending hold timer or stuck active hold on unmount or window blur
+  const onHoldEndRef = useRef(onHoldEnd);
+  onHoldEndRef.current = onHoldEnd;
+  useEffect(() => {
+    const cancelPendingHold = () => {
+      const st = stateRef.current;
+      if (st.holdTimer) {
+        window.clearTimeout(st.holdTimer);
+        st.holdTimer = undefined;
+      }
+      if (st.pressed) {
+        st.pressed = false;
+        if (actorRef.current) actorRef.current.dataset.pressed = "false";
+      }
+      if (st.didHold) {
+        st.didHold = false;
+        st.activePointerId = null;
+        onHoldEndRef.current?.();
+      } else {
+        st.activePointerId = null;
+      }
+    };
+    window.addEventListener("blur", cancelPendingHold);
+    return () => {
+      window.removeEventListener("blur", cancelPendingHold);
+      const st = stateRef.current;
+      if (st.holdTimer) {
+        window.clearTimeout(st.holdTimer);
+        st.holdTimer = undefined;
+      }
     };
   }, []);
 
@@ -476,63 +591,133 @@ export function KairoOrb({
     actorTransform = "translateY(0px)";
   } else if (mode === "listening-voice") {
     clipPeek = false;
-    containerStyle = { width: 236, height: 236, left: "50%", bottom: "calc(100% + 14px)", transform: "translateX(-50%)", zIndex: 10 };
+    containerStyle = {
+      width: "min(236px, max(140px, calc(100dvh - 180px)))",
+      height: "min(236px, max(140px, calc(100dvh - 180px)))",
+      left: "50%",
+      bottom: "calc(100% + 14px)",
+      transform: "translateX(-50%)",
+      zIndex: 10,
+    };
     actorTransform = "translateY(0px)";
   } else if (mode === "listening-video") {
     clipPeek = false;
     containerStyle = {
-      width: 132,
-      height: 132,
+      width: "min(132px, max(88px, calc(100dvh - 280px)))",
+      height: "min(132px, max(88px, calc(100dvh - 280px)))",
       left: "50%",
-      bottom: "calc(100% + min(247.5px, (100vw - 32px) * 0.5625) - 10px)",
+      bottom: "calc(100% + min(247.5px, (100vw - 32px) * 0.5625, max(110px, 100dvh - 240px)) - 10px)",
       transform: "translateX(-50%)",
       zIndex: 22,
     };
     actorTransform = "translateY(0px)";
   }
 
+  const isDucked = mode === "ducked";
+
+  const finishPointer = (e: React.PointerEvent<HTMLDivElement>, cancelled: boolean) => {
+    const st = stateRef.current;
+    if (st.activePointerId !== null && e.pointerId !== st.activePointerId) return;
+    if (st.holdTimer) {
+      window.clearTimeout(st.holdTimer);
+      st.holdTimer = undefined;
+    }
+    if (st.pressed) {
+      st.pressed = false;
+      e.currentTarget.dataset.pressed = "false";
+    }
+    try {
+      if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // Ignore release errors if pointer was already dropped by the browser
+    }
+    const wasHold = st.didHold;
+    st.didHold = false;
+    st.activePointerId = null;
+
+    if (wasHold) {
+      onHoldEnd?.();
+    } else if (!cancelled) {
+      onClick?.();
+    }
+  };
+
   return (
     <div
       style={containerStyle}
-      className={`pointer-events-none ${positioning === "inline" ? "relative" : "absolute"} transition-all duration-300 ${
+      aria-hidden={isDucked ? true : undefined}
+      className={`pointer-events-none ${positioning === "inline" ? "relative" : "absolute"} transition-all duration-300 motion-reduce:transition-none ${
         clipPeek ? "overflow-hidden" : "overflow-visible"
       }`}
     >
       <div
         ref={actorRef}
-        onPointerEnter={() => {
-          stateRef.current.hovered = true;
+        role="button"
+        tabIndex={isDucked ? -1 : 0}
+        onContextMenu={(e) => e.preventDefault()}
+        onPointerEnter={(e) => {
+          if (e.pointerType !== "touch") stateRef.current.hovered = true;
         }}
-        onPointerLeave={() => {
-          stateRef.current.hovered = false;
+        onPointerLeave={(e) => {
+          if (e.pointerType !== "touch") stateRef.current.hovered = false;
         }}
-        onPointerDown={() => {
+        onPointerDown={(e) => {
+          if (isDucked) return;
+          if (e.pointerType === "mouse" && e.button !== 0) return;
+          if (stateRef.current.activePointerId !== null) return;
+          stateRef.current.activePointerId = e.pointerId;
           stateRef.current.pulseUntil = performance.now() + 550;
           stateRef.current.didHold = false;
+          stateRef.current.pressed = true;
+          e.currentTarget.dataset.pressed = "true";
+          try {
+            e.currentTarget.setPointerCapture?.(e.pointerId);
+          } catch {
+            // Safe fallback if browser declines pointer capture
+          }
           if (onHoldStart) {
             stateRef.current.holdTimer = window.setTimeout(() => {
+              stateRef.current.holdTimer = undefined;
               stateRef.current.didHold = true;
               onHoldStart();
             }, 230);
           }
         }}
-        onPointerUp={() => {
-          if (stateRef.current.holdTimer) clearTimeout(stateRef.current.holdTimer);
-          if (stateRef.current.didHold) onHoldEnd?.();
-          else onClick?.();
+        onPointerUp={(e) => finishPointer(e, false)}
+        onPointerCancel={(e) => finishPointer(e, true)}
+        onLostPointerCapture={(e) => {
+          if (stateRef.current.activePointerId === e.pointerId) {
+            finishPointer(e, true);
+          }
+        }}
+        onKeyDown={(e) => {
+          if (isDucked) return;
+          if (e.key === "Enter") {
+            e.preventDefault();
+            onClick?.();
+          }
         }}
         style={{
           transform: `translate3d(var(--drift-x, 0px), var(--drift-y, 0px), 0) ${actorTransform}`,
           opacity: actorOpacity,
+          transition: "transform 420ms var(--ease-spring), opacity 220ms ease, scale 100ms ease-out",
+          WebkitTouchCallout: "none",
+          WebkitUserSelect: "none",
+          userSelect: "none",
+          touchAction: onHoldStart ? "none" : "manipulation",
           filter:
             mode === "listening-video"
               ? "drop-shadow(0 12px 14px rgba(0,0,0,0.24)) drop-shadow(0 3px 5px rgba(0,4,24,0.14))"
               : undefined,
         }}
-        className="kairo-orb-actor pointer-events-auto relative h-full w-full cursor-pointer select-none"
-        aria-label="Kairo interactive assistant orb"
+        className={`kairo-orb-actor relative h-full w-full select-none data-[pressed=true]:scale-[0.96] motion-reduce:data-[pressed=true]:scale-100 focus-visible:rounded-full focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#638cff] ${
+          isDucked ? "pointer-events-none" : "pointer-events-auto cursor-pointer"
+        }`}
+        aria-label="Kairo interactive assistant orb — tap to type, press and hold to speak"
       >
-        <canvas ref={canvasRef} className="block h-full w-full" />
+        <canvas ref={canvasRef} className="pointer-events-none block h-full w-full" />
       </div>
     </div>
   );
