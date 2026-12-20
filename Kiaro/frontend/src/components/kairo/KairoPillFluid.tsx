@@ -1,10 +1,13 @@
 import { useEffect, useRef } from "react";
+import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { Stop } from "@phosphor-icons/react";
 
 interface KairoPillFluidProps {
   stage: string;
   settling?: boolean;
-  onStop: () => void;
+  showStop?: boolean;
+  stopLabel?: string;
+  onStop?: () => void;
 }
 
 const VERT_SRC = `
@@ -104,10 +107,17 @@ const PILL_FRAG_SRC = `
   }
 `;
 
-export function KairoPillFluid({ stage, settling = false, onStop }: KairoPillFluidProps) {
+export function KairoPillFluid({
+  stage,
+  settling = false,
+  showStop = true,
+  stopLabel = "Stop",
+  onStop,
+}: KairoPillFluidProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const settlingRef = useRef(settling);
   settlingRef.current = settling;
+  const reducedMotion = useReducedMotion();
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -246,26 +256,46 @@ export function KairoPillFluid({ stage, settling = false, onStop }: KairoPillFlu
     <div className="flex w-full flex-col items-center">
       <div
         className="kairo-dock-bar is-running relative flex h-[58px] w-full max-w-[276px] items-center justify-center overflow-hidden rounded-[29px]"
+        style={{
+          transition: "background-color 180ms ease, border-color 180ms ease, box-shadow 180ms ease",
+        }}
         role="status"
         aria-live="polite"
       >
         <canvas ref={canvasRef} className="pointer-events-none absolute inset-0 h-full w-full" />
-        <span
+        <motion.span
+          key={stage}
+          initial={reducedMotion ? { opacity: 0.7 } : { opacity: 0.25, y: 3 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: reducedMotion ? 0.1 : 0.18, ease: [0.23, 1, 0.32, 1] }}
           className="relative z-10 max-w-full -translate-y-[2px] truncate px-4 text-[16.5px] font-medium tracking-[-0.01em] text-white"
           style={{ textShadow: "0 1px 6px rgba(0, 0, 0, 0.65)" }}
         >
           {stage}
-        </span>
+        </motion.span>
       </div>
-      <button
-        type="button"
-        onClick={onStop}
-        aria-label="Stop generation"
-        className="relative mt-[10px] inline-flex h-[32px] touch-manipulation select-none items-center gap-1.5 rounded-full border border-[#262932] bg-[#181a1f] px-3.5 text-[12px] font-medium text-[#f5f6f8] transition-[background-color,border-color,transform] duration-100 ease-out before:absolute before:-inset-x-2 before:-inset-y-1.5 before:content-[''] active:scale-[0.96] active:bg-[#21242b] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#638cff] [@media(hover:hover)_and_(pointer:fine)]:hover:border-[#363b47] [@media(hover:hover)_and_(pointer:fine)]:hover:bg-[#21242b]"
-      >
-        <Stop weight="fill" size={11} className="text-[#ff5555]" />
-        Stop
-      </button>
+      <AnimatePresence initial={false}>
+        {showStop && onStop && (
+          <motion.button
+            key="fluid-stop-btn"
+            type="button"
+            onClick={onStop}
+            aria-label="Stop generation"
+            initial={reducedMotion ? { opacity: 0 } : { opacity: 0, y: -4, scale: 0.96 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={
+              reducedMotion
+                ? { opacity: 0, pointerEvents: "none" }
+                : { opacity: 0, y: -4, scale: 0.96, pointerEvents: "none" }
+            }
+            transition={{ duration: reducedMotion ? 0.1 : 0.18, ease: [0.23, 1, 0.32, 1] }}
+            className="relative mt-[10px] inline-flex h-[32px] touch-manipulation select-none items-center gap-1.5 rounded-full border border-[#262932] bg-[#181a1f] px-3.5 text-[12px] font-medium text-[#f5f6f8] transition-[background-color,border-color,transform] duration-100 ease-out before:absolute before:-inset-x-2 before:-inset-y-1.5 before:content-[''] active:scale-[0.96] active:bg-[#21242b] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#638cff] [@media(hover:hover)_and_(pointer:fine)]:hover:border-[#363b47] [@media(hover:hover)_and_(pointer:fine)]:hover:bg-[#21242b]"
+          >
+            <Stop weight="fill" size={11} className="text-[#ff5555]" />
+            {stopLabel}
+          </motion.button>
+        )}
+      </AnimatePresence>
     </div>
   );
 }

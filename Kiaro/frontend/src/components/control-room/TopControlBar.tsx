@@ -38,9 +38,9 @@ export function TopControlBar({
             className="flex min-h-[44px] min-w-[44px] select-none touch-manipulation items-center justify-center rounded-[8px] transition-[transform,opacity] duration-100 ease-out active:scale-[0.95] active:opacity-80 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#638cff] sm:min-w-0 sm:justify-start"
           >
             <img
-              src="/brand/kairo-symbol-small.svg"
+              src="/brand/kairo-symbol-fluid.svg"
               alt="KAIRO"
-              className="h-[24px] w-[24px] sm:hidden"
+              className="h-[28px] w-[28px] sm:hidden"
             />
             <img
               src="/brand/kairo-lockup-dark.svg"

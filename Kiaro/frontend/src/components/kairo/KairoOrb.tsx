@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { type MutableRefObject, useEffect, useRef, useState } from "react";
 
 export type OrbMode =
   | "hero-home"
@@ -14,6 +14,7 @@ interface KairoOrbProps {
   positioning?: "dock" | "inline";
   typingGaze?: boolean;
   audioBands?: number[];
+  audioBandsRef?: MutableRefObject<number[]>;
   trayOffsetPx?: number;
   onClick?: () => void;
   onHoldStart?: () => void;
@@ -198,6 +199,7 @@ export function KairoOrb({
   positioning = "dock",
   typingGaze = false,
   audioBands,
+  audioBandsRef,
   trayOffsetPx = 0,
   onClick,
   onHoldStart,
@@ -205,6 +207,31 @@ export function KairoOrb({
 }: KairoOrbProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const actorRef = useRef<HTMLDivElement | null>(null);
+  const pressRef = useRef<HTMLDivElement | null>(null);
+  const driftRef = useRef<HTMLDivElement | null>(null);
+  const audioBandsRefInternal = useRef(audioBandsRef);
+  audioBandsRefInternal.current = audioBandsRef;
+
+  const [isShortViewport, setIsShortViewport] = useState(
+    typeof window !== "undefined" ? window.matchMedia("(max-height: 520px)").matches : false
+  );
+  const [prefersReduced, setPrefersReduced] = useState(
+    typeof window !== "undefined" ? window.matchMedia("(prefers-reduced-motion: reduce)").matches : false
+  );
+
+  useEffect(() => {
+    const shortMql = window.matchMedia("(max-height: 520px)");
+    const redMql = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const onShort = (e: MediaQueryListEvent) => setIsShortViewport(e.matches);
+    const onRed = (e: MediaQueryListEvent) => setPrefersReduced(e.matches);
+    shortMql.addEventListener("change", onShort);
+    redMql.addEventListener("change", onRed);
+    return () => {
+      shortMql.removeEventListener("change", onShort);
+      redMql.removeEventListener("change", onRed);
+    };
+  }, []);
+
   const stateRef = useRef({
     mode,
     typingGaze,
@@ -392,10 +419,11 @@ export function KairoOrb({
 
       let energySum = 0;
       let bandDelta = 0;
+      const liveBands = audioBandsRefInternal.current?.current ?? st.targetBands;
       for (let i = 0; i < 5; i++) {
         const prevB = bands[i];
         const tgt = isListening
-          ? st.targetBands[i] || (reduced ? 0.25 : 0.28 + 0.22 * Math.sin(t * (3.0 + i) + i))
+          ? liveBands[i] || (reduced ? 0.25 : 0.28 + 0.22 * Math.sin(t * (3.0 + i) + i))
           : 0;
         bands[i] += (tgt - bands[i]) * 0.24;
         bandDelta += Math.abs(bands[i] - prevB);
@@ -438,13 +466,15 @@ export function KairoOrb({
         else if (bt >= 0.095 && bt < 0.18) blink = 1 - (bt - 0.095) / 0.085;
       }
 
-      if (!reduced && actorRef.current) {
-        const driftAmp = isListening || st.mode === "ducked" ? 0 : isHero ? 1.35 : 1;
-        actorRef.current.style.setProperty("--drift-x", `${(Math.sin(t * 0.72) * 3.0 * driftAmp).toFixed(2)}px`);
-        actorRef.current.style.setProperty("--drift-y", `${(Math.cos(t * 1.05) * 3.8 * driftAmp).toFixed(2)}px`);
-      } else if (reduced && actorRef.current) {
-        actorRef.current.style.setProperty("--drift-x", "0px");
-        actorRef.current.style.setProperty("--drift-y", "0px");
+      if (driftRef.current) {
+        if (!reduced) {
+          const driftAmp = isListening || st.mode === "ducked" ? 0 : isHero ? 1.35 : 0.85;
+          const dx = (Math.sin(t * 0.72) * 3.0 * driftAmp).toFixed(2);
+          const dy = (Math.cos(t * 1.05) * 3.4 * driftAmp).toFixed(2);
+          driftRef.current.style.transform = `translate3d(${dx}px, ${dy}px, 0)`;
+        } else {
+          driftRef.current.style.transform = "translate3d(0px, 0px, 0)";
+        }
       }
 
       const resized = resize();
@@ -520,7 +550,7 @@ export function KairoOrb({
       }
       if (st.pressed) {
         st.pressed = false;
-        if (actorRef.current) actorRef.current.dataset.pressed = "false";
+        if (pressRef.current) pressRef.current.dataset.pressed = "false";
       }
       if (st.didHold) {
         st.didHold = false;
@@ -541,76 +571,41 @@ export function KairoOrb({
     };
   }, []);
 
-  // Placement & sizing across all 6 states per kairo_orb_chat_video_spec.md
-  let containerStyle: React.CSSProperties = {};
-  let actorTransform = "translateY(68px)";
+  // Fixed base container size so WebGL canvas backbuffer is NEVER reallocated during mode transitions.
+  // All placement & scale changes happen via GPU-composited transform + opacity only.
+  const isInline = positioning === "inline";
+  const baseSize = isInline ? 188 : 220;
+
+  let actorTransform = "translate3d(88px, 58px, 0) scale(0.5)";
   let actorOpacity = 1;
-  let clipPeek = true;
+  let zIndex = 0;
 
   if (mode === "hero-home") {
-    clipPeek = false;
-    containerStyle =
-      positioning === "inline"
-        ? { width: 188, height: 188, position: "relative", zIndex: 10 }
-        : { width: 188, height: 188, left: "50%", bottom: "calc(100% + 18px)", transform: "translateX(-50%)", zIndex: 10 };
-    actorTransform = "translateY(0px)";
+    zIndex = 10;
+    actorTransform = isInline
+      ? "translate3d(0px, 0px, 0) scale(1)"
+      : "translate3d(0px, -18px, 0) scale(0.855)";
   } else if (mode === "peek-collapsed") {
-    containerStyle = {
-      width: 124,
-      height: 124,
-      left: "74%",
-      bottom: `calc(100% - 14px + ${trayOffsetPx}px)`,
-      transform: "translateX(-50%)",
-      zIndex: 0,
-    };
-    actorTransform = "translateY(58px)";
+    zIndex = 0;
+    actorTransform = `translate3d(88px, ${58 - trayOffsetPx}px, 0) scale(0.5)`;
   } else if (mode === "peek-expanded") {
-    containerStyle = {
-      width: 124,
-      height: 124,
-      left: "74%",
-      bottom: `calc(100% - 14px + ${trayOffsetPx}px)`,
-      transform: "translateX(-50%)",
-      zIndex: 0,
-    };
-    actorTransform = "translateY(43px)";
+    zIndex = 0;
+    actorTransform = `translate3d(88px, ${40 - trayOffsetPx}px, 0) scale(0.52)`;
   } else if (mode === "ducked") {
-    containerStyle = {
-      width: 124,
-      height: 124,
-      left: "74%",
-      bottom: "calc(100% - 14px)",
-      transform: "translateX(-50%)",
-      zIndex: 0,
-    };
-    actorTransform = "translateY(128px) scale(0.76)";
+    zIndex = 0;
+    actorTransform = "translate3d(0px, 18px, 0) scale(0.45)";
     actorOpacity = 0;
   } else if (mode === "orb-floating") {
-    clipPeek = false;
-    containerStyle = { width: 148, height: 148, left: "50%", bottom: "8px", transform: "translateX(-50%)", zIndex: 10 };
-    actorTransform = "translateY(0px)";
+    zIndex = 10;
+    actorTransform = "translate3d(0px, -14px, 0) scale(0.68)";
   } else if (mode === "listening-voice") {
-    clipPeek = false;
-    containerStyle = {
-      width: "min(236px, max(140px, calc(100dvh - 180px)))",
-      height: "min(236px, max(140px, calc(100dvh - 180px)))",
-      left: "50%",
-      bottom: "calc(100% + 14px)",
-      transform: "translateX(-50%)",
-      zIndex: 10,
-    };
-    actorTransform = "translateY(0px)";
+    zIndex = 10;
+    const voiceScale = isShortViewport ? 0.72 : 0.92;
+    actorTransform = `translate3d(0px, -18px, 0) scale(${voiceScale})`;
   } else if (mode === "listening-video") {
-    clipPeek = false;
-    containerStyle = {
-      width: "min(132px, max(88px, calc(100dvh - 280px)))",
-      height: "min(132px, max(88px, calc(100dvh - 280px)))",
-      left: "50%",
-      bottom: "calc(100% + min(247.5px, (100vw - 32px) * 0.5625, max(110px, 100dvh - 240px)) - 10px)",
-      transform: "translateX(-50%)",
-      zIndex: 22,
-    };
-    actorTransform = "translateY(0px)";
+    zIndex = 25;
+    actorTransform =
+      "translate3d(0px, calc(-1 * (min(247.5px, (100vw - 32px) * 0.5625, max(110px, 100dvh - 240px)) - 10px)), 0) scale(0.5)";
   }
 
   const isDucked = mode === "ducked";
@@ -624,7 +619,7 @@ export function KairoOrb({
     }
     if (st.pressed) {
       st.pressed = false;
-      e.currentTarget.dataset.pressed = "false";
+      if (pressRef.current) pressRef.current.dataset.pressed = "false";
     }
     try {
       if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
@@ -646,78 +641,95 @@ export function KairoOrb({
 
   return (
     <div
-      style={containerStyle}
+      ref={actorRef}
+      role="button"
+      tabIndex={isDucked ? -1 : 0}
       aria-hidden={isDucked ? true : undefined}
-      className={`pointer-events-none ${positioning === "inline" ? "relative" : "absolute"} transition-all duration-300 motion-reduce:transition-none ${
-        clipPeek ? "overflow-hidden" : "overflow-visible"
+      onContextMenu={(e) => e.preventDefault()}
+      onPointerEnter={(e) => {
+        if (e.pointerType !== "touch") stateRef.current.hovered = true;
+      }}
+      onPointerLeave={(e) => {
+        if (e.pointerType !== "touch") stateRef.current.hovered = false;
+      }}
+      onPointerDown={(e) => {
+        if (isDucked) return;
+        if (e.pointerType === "mouse" && e.button !== 0) return;
+        if (stateRef.current.activePointerId !== null) return;
+        stateRef.current.activePointerId = e.pointerId;
+        stateRef.current.pulseUntil = performance.now() + 550;
+        stateRef.current.didHold = false;
+        stateRef.current.pressed = true;
+        if (pressRef.current) pressRef.current.dataset.pressed = "true";
+        try {
+          e.currentTarget.setPointerCapture?.(e.pointerId);
+        } catch {
+          // Safe fallback if browser declines pointer capture
+        }
+        if (onHoldStart) {
+          stateRef.current.holdTimer = window.setTimeout(() => {
+            stateRef.current.holdTimer = undefined;
+            stateRef.current.didHold = true;
+            onHoldStart();
+          }, 230);
+        }
+      }}
+      onPointerUp={(e) => finishPointer(e, false)}
+      onPointerCancel={(e) => finishPointer(e, true)}
+      onLostPointerCapture={(e) => {
+        if (stateRef.current.activePointerId === e.pointerId) {
+          finishPointer(e, true);
+        }
+      }}
+      onKeyDown={(e) => {
+        if (isDucked) return;
+        if (e.key === "Enter") {
+          e.preventDefault();
+          onClick?.();
+        }
+      }}
+      style={{
+        width: baseSize,
+        height: baseSize,
+        position: isInline ? "relative" : "absolute",
+        left: isInline ? undefined : "50%",
+        marginLeft: isInline ? undefined : -(baseSize / 2),
+        bottom: isInline ? undefined : "100%",
+        zIndex,
+        transformOrigin: "50% 100%",
+        transform: actorTransform,
+        opacity: actorOpacity,
+        transition: prefersReduced
+          ? "opacity 160ms cubic-bezier(0.23, 1, 0.32, 1)"
+          : "transform 340ms cubic-bezier(0.23, 1, 0.32, 1), opacity 200ms cubic-bezier(0.23, 1, 0.32, 1)",
+        willChange: "transform, opacity",
+        WebkitTouchCallout: "none",
+        WebkitUserSelect: "none",
+        userSelect: "none",
+        touchAction: onHoldStart ? "none" : "manipulation",
+      }}
+      className={`select-none focus-visible:rounded-full focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#638cff] ${
+        isDucked ? "pointer-events-none" : "pointer-events-auto cursor-pointer"
       }`}
+      aria-label="Kairo interactive assistant orb — tap to type, press and hold to speak"
     >
       <div
-        ref={actorRef}
-        role="button"
-        tabIndex={isDucked ? -1 : 0}
-        onContextMenu={(e) => e.preventDefault()}
-        onPointerEnter={(e) => {
-          if (e.pointerType !== "touch") stateRef.current.hovered = true;
-        }}
-        onPointerLeave={(e) => {
-          if (e.pointerType !== "touch") stateRef.current.hovered = false;
-        }}
-        onPointerDown={(e) => {
-          if (isDucked) return;
-          if (e.pointerType === "mouse" && e.button !== 0) return;
-          if (stateRef.current.activePointerId !== null) return;
-          stateRef.current.activePointerId = e.pointerId;
-          stateRef.current.pulseUntil = performance.now() + 550;
-          stateRef.current.didHold = false;
-          stateRef.current.pressed = true;
-          e.currentTarget.dataset.pressed = "true";
-          try {
-            e.currentTarget.setPointerCapture?.(e.pointerId);
-          } catch {
-            // Safe fallback if browser declines pointer capture
-          }
-          if (onHoldStart) {
-            stateRef.current.holdTimer = window.setTimeout(() => {
-              stateRef.current.holdTimer = undefined;
-              stateRef.current.didHold = true;
-              onHoldStart();
-            }, 230);
-          }
-        }}
-        onPointerUp={(e) => finishPointer(e, false)}
-        onPointerCancel={(e) => finishPointer(e, true)}
-        onLostPointerCapture={(e) => {
-          if (stateRef.current.activePointerId === e.pointerId) {
-            finishPointer(e, true);
-          }
-        }}
-        onKeyDown={(e) => {
-          if (isDucked) return;
-          if (e.key === "Enter") {
-            e.preventDefault();
-            onClick?.();
-          }
-        }}
-        style={{
-          transform: `translate3d(var(--drift-x, 0px), var(--drift-y, 0px), 0) ${actorTransform}`,
-          opacity: actorOpacity,
-          transition: "transform 420ms var(--ease-spring), opacity 220ms ease, scale 100ms ease-out",
-          WebkitTouchCallout: "none",
-          WebkitUserSelect: "none",
-          userSelect: "none",
-          touchAction: onHoldStart ? "none" : "manipulation",
-          filter:
-            mode === "listening-video"
-              ? "drop-shadow(0 12px 14px rgba(0,0,0,0.24)) drop-shadow(0 3px 5px rgba(0,4,24,0.14))"
-              : undefined,
-        }}
-        className={`kairo-orb-actor relative h-full w-full select-none data-[pressed=true]:scale-[0.96] motion-reduce:data-[pressed=true]:scale-100 focus-visible:rounded-full focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#638cff] ${
-          isDucked ? "pointer-events-none" : "pointer-events-auto cursor-pointer"
-        }`}
-        aria-label="Kairo interactive assistant orb — tap to type, press and hold to speak"
+        ref={pressRef}
+        data-pressed="false"
+        className="pointer-events-none h-full w-full transition-transform duration-100 ease-out data-[pressed=true]:scale-[0.96] motion-reduce:transition-none motion-reduce:data-[pressed=true]:scale-100"
       >
-        <canvas ref={canvasRef} className="pointer-events-none block h-full w-full" />
+        <div
+          ref={driftRef}
+          className="pointer-events-none h-full w-full"
+          style={{
+            filter:
+              mode === "listening-video"
+                ? "drop-shadow(0 12px 14px rgba(0,0,0,0.24)) drop-shadow(0 3px 5px rgba(0,4,24,0.14))"
+                : undefined,
+          }}
+        >
+          <canvas ref={canvasRef} className="pointer-events-none block h-full w-full" />
+        </div>
       </div>
     </div>
   );

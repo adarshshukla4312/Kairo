@@ -61,7 +61,8 @@
 
   --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
   --ease-morph: cubic-bezier(0.175, 0.885, 0.32, 1.18);
-  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
 }
 
 html,
@@ -134,13 +135,10 @@ body {
   border: 1px solid rgba(255, 255, 255, 0.085);
   box-shadow: 0 8px 24px -8px rgba(0, 0, 0, 0.52), inset 0 1px 0 rgba(255, 255, 255, 0.045);
   transition:
-    width 360ms var(--ease-morph),
-    max-width 360ms var(--ease-morph),
-    height 320ms var(--ease-morph),
-    border-radius 320ms var(--ease-out),
-    background-color 200ms ease,
-    border-color 200ms ease,
-    box-shadow 220ms ease;
+    background-color 180ms ease,
+    border-color 180ms ease,
+    transform 200ms var(--ease-out),
+    opacity 180ms ease;
 }
 
 .kairo-dock-bar.is-expanded {

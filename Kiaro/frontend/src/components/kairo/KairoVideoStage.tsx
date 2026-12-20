@@ -1,4 +1,5 @@
-import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from "react";
+import { type MutableRefObject, forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from "react";
+import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { Camera, X } from "@phosphor-icons/react";
 import { uploadMedia } from "../../api/client";
 
@@ -14,7 +15,8 @@ export interface KairoVideoStageHandle {
 
 interface KairoVideoStageProps {
   active: boolean;
-  audioBands: number[];
+  audioBands?: number[];
+  audioBandsRef?: MutableRefObject<number[]>;
   onFrameUploaded: (frame: CapturedFrameInfo) => void;
   onClose: () => void;
 }
@@ -61,7 +63,7 @@ function buildThumbnailDataUrl(source: HTMLCanvasElement): string {
 }
 
 export const KairoVideoStage = forwardRef<KairoVideoStageHandle, KairoVideoStageProps>(function KairoVideoStage(
-  { active, audioBands, onFrameUploaded, onClose },
+  { active, audioBands, audioBandsRef, onFrameUploaded, onClose },
   ref
 ) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -72,9 +74,15 @@ export const KairoVideoStage = forwardRef<KairoVideoStageHandle, KairoVideoStage
   const inFlightRef = useRef<Promise<CapturedFrameInfo | null> | null>(null);
   const activeRef = useRef(active);
   const onFrameUploadedRef = useRef(onFrameUploaded);
+  const barRefs = useRef<(HTMLSpanElement | null)[]>([]);
+  const audioBandsRefInternal = useRef(audioBandsRef);
+  const audioBandsPropRef = useRef(audioBands);
+  const reducedMotion = useReducedMotion();
 
   activeRef.current = active;
   onFrameUploadedRef.current = onFrameUploaded;
+  audioBandsRefInternal.current = audioBandsRef;
+  audioBandsPropRef.current = audioBands;
 
   const [latestFrame, setLatestFrame] = useState<CapturedFrameInfo | null>(null);
   const [flash, setFlash] = useState(false);
@@ -295,81 +303,172 @@ export const KairoVideoStage = forwardRef<KairoVideoStageHandle, KairoVideoStage
     };
   }, [active, captureAndUpload]);
 
-  if (!active) return null;
+  // Drive the 5 live audio meter bars directly via GPU scaleY() with zero React re-renders
+  useEffect(() => {
+    if (!active) return;
+    let rafId = 0;
+    const smooth = [0.25, 0.3, 0.28, 0.25, 0.22];
+    let isVisible = !document.hidden;
+    const reducedMql = window.matchMedia("(prefers-reduced-motion: reduce)");
+
+    const drawStatic = () => {
+      for (let i = 0; i < 5; i++) {
+        const el = barRefs.current[i];
+        if (el) el.style.transform = `scaleY(${[0.35, 0.55, 0.72, 0.5, 0.35][i]})`;
+      }
+    };
+
+    const tick = () => {
+      if (!isVisible) {
+        rafId = 0;
+        return;
+      }
+      if (reducedMql.matches) {
+        drawStatic();
+        rafId = 0;
+        return;
+      }
+      const src = audioBandsRefInternal.current?.current ?? audioBandsPropRef.current;
+      for (let i = 0; i < 5; i++) {
+        const target = Math.max(0.22, Math.min(1, src?.[i] ?? 0.24));
+        smooth[i] += (target - smooth[i]) * 0.3;
+        const el = barRefs.current[i];
+        if (el) el.style.transform = `scaleY(${smooth[i].toFixed(3)})`;
+      }
+      rafId = requestAnimationFrame(tick);
+    };
+
+    const onVisibility = () => {
+      isVisible = !document.hidden;
+      if (isVisible && !rafId && !reducedMql.matches) {
+        rafId = requestAnimationFrame(tick);
+      } else if (!isVisible && rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+    };
+    const onReduced = () => {
+      if (reducedMql.matches) {
+        if (rafId) {
+          cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+        drawStatic();
+      } else if (isVisible && !rafId) {
+        rafId = requestAnimationFrame(tick);
+      }
+    };
+
+    document.addEventListener("visibilitychange", onVisibility);
+    reducedMql.addEventListener("change", onReduced);
+    if (reducedMql.matches) drawStatic();
+    else rafId = requestAnimationFrame(tick);
+
+    return () => {
+      cancelAnimationFrame(rafId);
+      document.removeEventListener("visibilitychange", onVisibility);
+      reducedMql.removeEventListener("change", onReduced);
+    };
+  }, [active]);
 
   return (
-    <div
-      className="relative mb-3 aspect-video overflow-hidden overscroll-contain rounded-[18px] border border-white/15 bg-[#07080c]"
-      style={{
-        width: "min(440px, calc(100vw - 32px), max(195.5px, calc((100dvh - 240px) * 1.7778)))",
-        boxShadow: "0 20px 50px -12px rgba(0,0,0,0.78)",
-      }}
-    >
-      <video ref={videoRef} autoPlay playsInline muted disablePictureInPicture className="h-full w-full object-cover" />
-      {camError && (
-        <div className="absolute inset-0 flex items-center justify-center bg-[#07080c]/92 p-4 text-center text-xs leading-relaxed text-[#a6aab4]">
-          {camError}
-        </div>
-      )}
-      {flash && (
-        <div className="pointer-events-none absolute inset-0 bg-white/25 transition-opacity duration-150 motion-reduce:hidden" />
-      )}
+    <div className="pointer-events-none absolute inset-x-0 bottom-[calc(100%+12px)] z-[22] flex justify-center">
+      <AnimatePresence initial={false}>
+        {active && (
+          <motion.div
+            key="kairo-video-stage"
+            initial={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 12, scale: 0.96 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={
+              reducedMotion
+                ? { opacity: 0, pointerEvents: "none" }
+                : { opacity: 0, y: 10, scale: 0.96, pointerEvents: "none" }
+            }
+            transition={{ duration: reducedMotion ? 0.12 : 0.22, ease: [0.23, 1, 0.32, 1] }}
+            className="pointer-events-auto relative aspect-video origin-bottom overflow-hidden overscroll-contain rounded-[18px] border border-white/15 bg-[#07080c]"
+            style={{
+              width: "min(440px, calc(100vw - 32px), max(195.5px, calc((100dvh - 240px) * 1.7778)))",
+              boxShadow: "0 20px 50px -12px rgba(0,0,0,0.78)",
+            }}
+          >
+            <video
+              ref={videoRef}
+              autoPlay
+              playsInline
+              muted
+              disablePictureInPicture
+              className="h-full w-full object-cover"
+            />
+            {camError && (
+              <div className="absolute inset-0 flex items-center justify-center bg-[#07080c]/92 p-4 text-center text-xs leading-relaxed text-[#a6aab4]">
+                {camError}
+              </div>
+            )}
+            {flash && (
+              <div className="pointer-events-none absolute inset-0 bg-white/25 transition-opacity duration-150 motion-reduce:hidden" />
+            )}
 
-      {/* Top-left minimal Live Cam pill; top-center stays 100% empty for perched Kairo */}
-      <div className="absolute left-3 top-3 flex items-center gap-1.5 rounded-full border border-white/10 bg-[#0f0f0f]/80 px-2.5 py-1 text-[11px] font-medium text-[#f5f6f8]">
-        <span className="h-1.5 w-1.5 rounded-full bg-[#38bdf8]" />
-        <span>Live Cam</span>
-      </div>
+            {/* Top-left minimal Live Cam pill; top-center stays 100% empty for perched Kairo */}
+            <div className="absolute left-3 top-3 flex items-center gap-1.5 rounded-full border border-white/10 bg-[#0f0f0f]/80 px-2.5 py-1 text-[11px] font-medium text-[#f5f6f8]">
+              <span className="h-1.5 w-1.5 rounded-full bg-[#38bdf8]" />
+              <span>Live Cam</span>
+            </div>
 
-      {/* Top-right Snap + Close — 36px visual with 44px non-overlapping touch targets */}
-      <div className="absolute right-2.5 top-2.5 flex items-center gap-2">
-        <button
-          type="button"
-          onClick={() => void captureAndUpload(true)}
-          aria-label="Snap camera frame"
-          title="Snap frame now"
-          className="relative flex h-9 w-9 touch-manipulation select-none items-center justify-center rounded-full border border-white/15 bg-[#0f0f0f]/85 text-[#f5f6f8] transition-[background-color,transform] duration-100 ease-out before:absolute before:-inset-1 before:content-[''] active:scale-[0.94] active:bg-[#21242b] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#638cff] [@media(hover:hover)_and_(pointer:fine)]:hover:bg-[#21242b]"
-        >
-          <Camera size={16} />
-        </button>
-        <button
-          type="button"
-          onClick={onClose}
-          aria-label="Cancel video session"
-          title="Cancel video session"
-          className="relative flex h-9 w-9 touch-manipulation select-none items-center justify-center rounded-full border border-white/15 bg-[#0f0f0f]/85 text-[#f5f6f8] transition-[background-color,color,transform] duration-100 ease-out before:absolute before:-inset-1 before:content-[''] active:scale-[0.94] active:bg-[#2e1214] active:text-[#ff5555] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#638cff] [@media(hover:hover)_and_(pointer:fine)]:hover:bg-[#2e1214] [@media(hover:hover)_and_(pointer:fine)]:hover:text-[#ff5555]"
-        >
-          <X size={16} />
-        </button>
-      </div>
+            {/* Top-right Snap + Close — 36px visual with 44px non-overlapping touch targets */}
+            <div className="absolute right-2.5 top-2.5 flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void captureAndUpload(true)}
+                aria-label="Snap camera frame"
+                title="Snap frame now"
+                className="relative flex h-9 w-9 touch-manipulation select-none items-center justify-center rounded-full border border-white/15 bg-[#0f0f0f]/85 text-[#f5f6f8] transition-[background-color,transform] duration-100 ease-out before:absolute before:-inset-1 before:content-[''] active:scale-[0.94] active:bg-[#21242b] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#638cff] [@media(hover:hover)_and_(pointer:fine)]:hover:bg-[#21242b]"
+              >
+                <Camera size={16} />
+              </button>
+              <button
+                type="button"
+                onClick={onClose}
+                aria-label="Cancel video session"
+                title="Cancel video session"
+                className="relative flex h-9 w-9 touch-manipulation select-none items-center justify-center rounded-full border border-white/15 bg-[#0f0f0f]/85 text-[#f5f6f8] transition-[background-color,color,transform] duration-100 ease-out before:absolute before:-inset-1 before:content-[''] active:scale-[0.94] active:bg-[#2e1214] active:text-[#ff5555] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#638cff] [@media(hover:hover)_and_(pointer:fine)]:hover:bg-[#2e1214] [@media(hover:hover)_and_(pointer:fine)]:hover:text-[#ff5555]"
+              >
+                <X size={16} />
+              </button>
+            </div>
 
-      {/* Bottom-left 5-bar live audio meter */}
-      <div
-        aria-hidden="true"
-        className="absolute bottom-3 left-3 flex h-4 items-end gap-1 rounded-full bg-[#0f0f0f]/75 px-2.5 py-1"
-      >
-        {audioBands.map((b, i) => (
-          <span
-            key={i}
-            className="w-[3px] rounded-full bg-[#38bdf8] transition-all duration-75 motion-reduce:transition-none"
-            style={{ height: `${Math.max(3, Math.round(b * 12))}px` }}
-          />
-        ))}
-      </div>
+            {/* Bottom-left 5-bar live audio meter (GPU scaleY only) */}
+            <div
+              aria-hidden="true"
+              className="absolute bottom-3 left-3 flex h-5 items-end gap-1 rounded-full bg-[#0f0f0f]/75 px-2.5 py-1"
+            >
+              {[0, 1, 2, 3, 4].map((i) => (
+                <span
+                  key={i}
+                  ref={(el) => {
+                    barRefs.current[i] = el;
+                  }}
+                  className="h-3 w-[3px] origin-bottom rounded-full bg-[#38bdf8]"
+                  style={{ transform: "scaleY(0.25)" }}
+                />
+              ))}
+            </div>
 
-      {/* Bottom-right live captured frame thumbnail + size readout */}
-      <div className="absolute bottom-3 right-3 flex max-w-[calc(100%-84px)] items-center gap-2 rounded-full border border-white/10 bg-[#0f0f0f]/80 py-0.5 pl-1 pr-2.5">
-        {latestFrame && (
-          <img
-            src={latestFrame.previewUrl}
-            alt="Captured frame preview"
-            className="h-5 w-7 shrink-0 rounded-[4px] border border-white/20 object-cover"
-          />
+            {/* Bottom-right live captured frame thumbnail + size readout */}
+            <div className="absolute bottom-3 right-3 flex max-w-[calc(100%-84px)] items-center gap-2 rounded-full border border-white/10 bg-[#0f0f0f]/80 py-0.5 pl-1 pr-2.5">
+              {latestFrame && (
+                <img
+                  src={latestFrame.previewUrl}
+                  alt="Captured frame preview"
+                  className="h-5 w-7 shrink-0 rounded-[4px] border border-white/20 object-cover"
+                />
+              )}
+              <span className="font-mono-tabular truncate text-[10.5px] text-[#a6aab4]">
+                {latestFrame ? `Snapped · ~${latestFrame.kb} KB` : "Waiting for frame..."}
+              </span>
+            </div>
+          </motion.div>
         )}
-        <span className="font-mono-tabular truncate text-[10.5px] text-[#a6aab4]">
-          {latestFrame ? `Snapped · ~${latestFrame.kb} KB` : "Waiting for frame..."}
-        </span>
-      </div>
+      </AnimatePresence>
     </div>
   );
 });

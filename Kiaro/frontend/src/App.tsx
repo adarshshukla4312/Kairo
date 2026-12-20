@@ -55,6 +55,12 @@ const TIER_ROUTE_SHORT: Record<string, string> = {
   Hard: "RAG + Parallel verify",
 };
 
+const MOBILE_SUGGESTION_SHORT: Partial<Record<PromptTier, string>> = {
+  Easy: "Taj Mahal",
+  Medium: "Python news",
+  Hard: "FDA + Warfarin",
+};
+
 export default function App() {
   const [activeTab, setActiveTab] = useState<ControlRoomTab>("chat");
   const [turns, setTurns] = useState<ChatTurn[]>([]);
@@ -165,12 +171,12 @@ export default function App() {
     .reverse();
 
   const bgDimClass = voiceActive
-    ? "pointer-events-none select-none blur-[5px] opacity-35 transition-all duration-200 motion-reduce:transition-none"
-    : "transition-all duration-200 motion-reduce:transition-none";
+    ? "pointer-events-none select-none blur-[5px] opacity-35 transition-opacity duration-200 ease-[cubic-bezier(0.23,1,0.32,1)] motion-reduce:transition-none"
+    : "transition-opacity duration-200 ease-[cubic-bezier(0.23,1,0.32,1)] motion-reduce:transition-none";
 
   const dagBackdropBlurClass = dagTrace
-    ? "pointer-events-none select-none blur-[6px] scale-[0.992] opacity-55 transition-all duration-250 ease-[cubic-bezier(0.16,1,0.3,1)] motion-reduce:transform-none motion-reduce:transition-none"
-    : "transition-all duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] motion-reduce:transition-none";
+    ? "pointer-events-none select-none opacity-65 transition-opacity duration-200 ease-[cubic-bezier(0.23,1,0.32,1)] motion-reduce:transition-none"
+    : "transition-opacity duration-200 ease-[cubic-bezier(0.23,1,0.32,1)] motion-reduce:transition-none";
 
   return (
     <ErrorBoundary>
@@ -211,7 +217,7 @@ export default function App() {
                 <div className="my-auto flex w-full max-w-[540px] flex-col items-center">
                   {/* Full-size enlarged & wobbly Kairo centered above tagline & search box */}
                   <div
-                    className={`mb-3 flex items-center justify-center transition-all duration-250 motion-reduce:transform-none motion-reduce:transition-none sm:mb-4 ${
+                    className={`mb-3 flex items-center justify-center transition-[opacity,transform] duration-200 ease-[cubic-bezier(0.23,1,0.32,1)] motion-reduce:transform-none motion-reduce:transition-none sm:mb-4 ${
                       voiceActive ? "pointer-events-none scale-90 opacity-0" : "opacity-100"
                     }`}
                   >
@@ -242,9 +248,36 @@ export default function App() {
                     />
                   </div>
 
+                  {/* Compact pill strip on mobile so home stays spacious and centered on Kairo + composer */}
+                  <div
+                    className={`mt-4 flex w-full flex-wrap items-center justify-center gap-2 sm:hidden ${bgDimClass}`}
+                  >
+                    {PROMPT_SUGGESTIONS.map((item) => (
+                      <button
+                        key={item.tier}
+                        type="button"
+                        disabled={isRunning}
+                        aria-label={`${item.tier}: ${item.query}`}
+                        onClick={() => {
+                          setActiveTier(item.tier);
+                          void handleSubmit({ query: item.query, input_mode: "text" });
+                        }}
+                        className="relative inline-flex min-h-[36px] touch-manipulation select-none items-center gap-1.5 rounded-full border border-white/[0.09] bg-white/[0.03] px-3 py-1.5 text-[12px] text-[#d6d9e0] transition-[background-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] before:absolute before:-inset-y-1 before:inset-x-0 before:content-[''] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#638cff] active:scale-[0.97] active:bg-white/[0.08] disabled:cursor-not-allowed disabled:opacity-45 motion-reduce:transform-none motion-reduce:transition-none"
+                      >
+                        <span className="font-medium text-[#638cff]">{item.tier}</span>
+                        <span aria-hidden="true" className="text-[#5a5e68]">
+                          ·
+                        </span>
+                        <span className="whitespace-nowrap">
+                          {MOBILE_SUGGESTION_SHORT[item.tier] ?? item.tier}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+
                   {/* Hairline-divided 3-row interactive prompt list aligned to composer width */}
                   <div
-                    className={`mt-5 w-full divide-y divide-white/[0.07] border-y border-white/[0.07] sm:mt-7 ${bgDimClass}`}
+                    className={`mt-7 hidden w-full divide-y divide-white/[0.07] border-y border-white/[0.07] sm:block ${bgDimClass}`}
                   >
                     {PROMPT_SUGGESTIONS.map((item) => (
                       <button
@@ -274,7 +307,7 @@ export default function App() {
                           </span>
                           <ArrowUp
                             size={13}
-                            className="rotate-45 text-[#828794] transition-all duration-150 group-hover:translate-x-[1px] group-hover:-translate-y-[1px] group-hover:text-[#f5f6f8] group-active:text-[#f5f6f8] motion-reduce:transform-none motion-reduce:transition-none"
+                            className="rotate-45 text-[#828794] transition-[transform,color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] group-hover:translate-x-[1px] group-hover:-translate-y-[1px] group-hover:text-[#f5f6f8] group-active:text-[#f5f6f8] motion-reduce:transform-none motion-reduce:transition-none"
                           />
                         </div>
                       </button>

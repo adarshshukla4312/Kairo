@@ -65,6 +65,7 @@ interface LaidSpan extends TraceSpan {
 
 interface RowHandle {
   el: HTMLElement;
+  bar: HTMLElement | null;
   meta: HTMLElement | null;
   dur: HTMLElement | null;
   status: HTMLElement | null;
@@ -177,6 +178,7 @@ export const TraceSpanRow = React.memo(function TraceSpanRow({
           node
             ? {
                 el: node,
+                bar: node.querySelector<HTMLElement>("[data-part='bar']"),
                 meta: node.querySelector<HTMLElement>("[data-part='meta']"),
                 dur: node.querySelector<HTMLElement>("[data-part='dur']"),
                 status: node.querySelector<HTMLElement>("[data-part='status']"),
@@ -192,7 +194,6 @@ export const TraceSpanRow = React.memo(function TraceSpanRow({
       data-slot="trace-span"
       data-state={settled}
       data-selected={selected ? "true" : undefined}
-      style={{ "--p": 1 } as React.CSSProperties}
       className={cn(
         "group/row relative flex min-h-[44px] items-center px-[var(--pad)] transition-colors duration-150 [@media(pointer:fine)]:h-[var(--row)] [@media(pointer:fine)]:min-h-0",
         "hover:bg-white/[0.025] active:bg-white/[0.05] data-[selected=true]:bg-[#1b1f2a] data-[state=running]:bg-[#171b24]"
@@ -256,9 +257,10 @@ export const TraceSpanRow = React.memo(function TraceSpanRow({
         >
           {!isSkipped && <span aria-hidden="true" className="absolute inset-0 bg-white/[0.07]" />}
           <span
+            data-part="bar"
             aria-hidden="true"
             className={cn("absolute inset-0 origin-left rounded-full", barFillClass)}
-            style={{ transform: "scaleX(var(--p,1))" }}
+            style={{ transform: "scaleX(1)" }}
           />
         </div>
       </div>
@@ -327,13 +329,16 @@ export function AgentTrace({
 
   const rootRef = React.useRef<HTMLDivElement>(null);
   const railRef = React.useRef<HTMLDivElement>(null);
+  const playheadRef = React.useRef<HTMLDivElement>(null);
+  const sliderFillRef = React.useRef<HTMLDivElement>(null);
+  const sliderThumbRef = React.useRef<HTMLDivElement>(null);
   const clockRef = React.useRef<HTMLSpanElement>(null);
   const statusRef = React.useRef<HTMLSpanElement>(null);
   const rowsRef = React.useRef<(RowHandle | null)[]>([]);
   const timeRef = React.useRef(initialTime);
   const playingRef = React.useRef(false);
   const seekRef = React.useRef<(ms: number) => void>(() => {});
-  const runRef = React.useRef<() => void>(() => {});
+  const runRef = React.useRef<(force?: boolean) => void>(() => {});
   const haltRef = React.useRef<() => void>(() => {});
   const [playing, setPlaying] = React.useState(false);
   const [internalSelected, setInternalSelected] = React.useState<string | null>(null);
@@ -374,9 +379,19 @@ export function AgentTrace({
     const paint = () => {
       const t = timeRef.current;
       const o = opts.current;
-      const ratio = (t / o.total).toFixed(5);
+      const ratioNum = clamp(t / o.total, 0, 1);
+      const ratio = ratioNum.toFixed(5);
       if (ratio !== lastT) {
-        root.style.setProperty("--t", ratio);
+        const pct = `${(ratioNum * 100).toFixed(3)}%`;
+        if (playheadRef.current) {
+          playheadRef.current.style.transform = `translateX(${pct})`;
+        }
+        if (sliderFillRef.current) {
+          sliderFillRef.current.style.transform = `scaleX(${ratio})`;
+        }
+        if (sliderThumbRef.current) {
+          sliderThumbRef.current.style.transform = `translateX(${pct})`;
+        }
         lastT = ratio;
       }
 
@@ -385,7 +400,7 @@ export function AgentTrace({
         const { span } = row;
         const p = span.dur > 0 ? clamp((t - span.start) / span.dur, 0, 1) : t >= span.start ? 1 : 0;
         if (p !== row.lastP) {
-          row.el.style.setProperty("--p", p.toFixed(4));
+          if (row.bar) row.bar.style.transform = `scaleX(${p.toFixed(4)})`;
           row.lastP = p;
         }
         const state = t < span.start ? "queued" : p < 1 ? "running" : span.status === "error" ? "error" : "done";
@@ -462,7 +477,21 @@ export function AgentTrace({
       if (playingRef.current) raf = requestAnimationFrame(frame);
     };
 
-    const start = () => {
+    const start = (force = false) => {
+      if (force) onScreen = true;
+      if (!onScreen) {
+        const r = root.getBoundingClientRect();
+        if (
+          r.width > 0 &&
+          r.height > 0 &&
+          r.bottom > 0 &&
+          r.top < window.innerHeight &&
+          r.right > 0 &&
+          r.left < window.innerWidth
+        ) {
+          onScreen = true;
+        }
+      }
       if (raf || !playingRef.current || !onScreen || document.hidden) return;
       last = 0;
       raf = requestAnimationFrame(frame);
@@ -503,15 +532,18 @@ export function AgentTrace({
         if (onScreen) start();
         else halt();
       },
-      { threshold: 0 }
+      { threshold: 0, rootMargin: "160px" }
     );
 
     io.observe(root);
     document.addEventListener("visibilitychange", onVisibility);
     media.addEventListener("change", onMedia);
     start();
+    // Drawer slide-ins can finish after initial off-screen IO reports false; re-check once settled
+    const settleTimer = window.setTimeout(() => start(), 320);
 
     return () => {
+      window.clearTimeout(settleTimer);
       halt();
       io.disconnect();
       document.removeEventListener("visibilitychange", onVisibility);
@@ -543,7 +575,7 @@ export function AgentTrace({
     playingRef.current = next;
     setPlaying(next);
     seekRef.current(timeRef.current);
-    if (next) runRef.current();
+    if (next) runRef.current(true);
     else haltRef.current();
   };
 
@@ -554,46 +586,43 @@ export function AgentTrace({
     if (width > 0) seekRef.current(((clientX - rect.left - inset) / width) * total);
   };
   const onScrubDown = (e: React.PointerEvent<HTMLElement>) => {
-    e.currentTarget.setPointerCapture(e.pointerId);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore synthetic events without active pointer capture
+    }
     scrubFrom(e.clientX, e.currentTarget);
   };
   const onScrubMove = (e: React.PointerEvent<HTMLElement>) => {
     if (e.currentTarget.hasPointerCapture(e.pointerId)) scrubFrom(e.clientX, e.currentTarget);
   };
   const onScrubUp = (e: React.PointerEvent<HTMLElement>) => {
-    if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      // Pointer capture already released by browser
+    }
   };
 
-  // On touch, allow vertical scroll over the waterfall bars; only scrub horizontally or select tapped row
-  const scrubOriginRef = React.useRef<{ id: number; x: number; y: number; active: boolean } | null>(null);
+  // On touch, trace-scrub stays purely tap-to-select so overflow-x-auto and vertical scroll never fight;
+  // horizontal scrubbing happens on the dedicated role="slider" playhead.
+  const tapOriginRef = React.useRef<{ id: number; x: number; y: number } | null>(null);
   const onOverlayPointerDown = (e: React.PointerEvent<HTMLElement>) => {
     if (e.pointerType === "mouse") {
       onScrubDown(e);
       return;
     }
-    scrubOriginRef.current = { id: e.pointerId, x: e.clientX, y: e.clientY, active: false };
+    tapOriginRef.current = { id: e.pointerId, x: e.clientX, y: e.clientY };
   };
   const onOverlayPointerMove = (e: React.PointerEvent<HTMLElement>) => {
     if (e.pointerType === "mouse") {
       onScrubMove(e);
       return;
     }
-    const origin = scrubOriginRef.current;
+    const origin = tapOriginRef.current;
     if (!origin || origin.id !== e.pointerId) return;
-    if (origin.active) {
-      scrubFrom(e.clientX, e.currentTarget);
-      return;
-    }
-    const dx = Math.abs(e.clientX - origin.x);
-    const dy = Math.abs(e.clientY - origin.y);
-    if (dy > 8 && dy > dx) {
-      scrubOriginRef.current = null;
-      return;
-    }
-    if (dx > 6 && dx > dy) {
-      origin.active = true;
-      e.currentTarget.setPointerCapture(e.pointerId);
-      scrubFrom(e.clientX, e.currentTarget);
+    if (Math.hypot(e.clientX - origin.x, e.clientY - origin.y) > 8) {
+      tapOriginRef.current = null;
     }
   };
   const onOverlayPointerUp = (e: React.PointerEvent<HTMLElement>) => {
@@ -601,28 +630,21 @@ export function AgentTrace({
       onScrubUp(e);
       return;
     }
-    const origin = scrubOriginRef.current;
-    scrubOriginRef.current = null;
+    const origin = tapOriginRef.current;
+    tapOriginRef.current = null;
     if (!origin || origin.id !== e.pointerId) return;
-    if (origin.active) {
-      if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
-      return;
-    }
+    if (Math.hypot(e.clientX - origin.x, e.clientY - origin.y) > 8) return;
     // Clean tap on a waterfall bar: select the matching row so touch users can inspect it
     const hitRow = rowsRef.current.find((row) => {
       if (!row) return false;
       const rect = row.el.getBoundingClientRect();
       return e.clientY >= rect.top && e.clientY <= rect.bottom;
     });
-    if (hitRow) {
-      selectSpan(hitRow.span);
-    } else {
-      scrubFrom(e.clientX, e.currentTarget);
-    }
+    if (hitRow) selectSpan(hitRow.span);
   };
   const onOverlayPointerCancel = (e: React.PointerEvent<HTMLElement>) => {
-    scrubOriginRef.current = null;
-    onScrubUp(e);
+    tapOriginRef.current = null;
+    if (e.pointerType === "mouse") onScrubUp(e);
   };
 
   const onRailKeyDown = (e: React.KeyboardEvent) => {
@@ -664,6 +686,8 @@ export function AgentTrace({
   );
 
   const trackBox = "absolute left-[calc(var(--gutter)+var(--pad))] right-[calc(var(--meta)+var(--pad))]";
+  const initialRatio = clamp(initialTime / total, 0, 1);
+  const initialPct = `${(initialRatio * 100).toFixed(3)}%`;
 
   return (
     <div
@@ -723,6 +747,7 @@ export function AgentTrace({
             onPointerMove={onScrubMove}
             onPointerUp={onScrubUp}
             onPointerCancel={onScrubUp}
+            onLostPointerCapture={onScrubUp}
             className="relative h-6 cursor-ew-resize touch-none border-b border-[#1b1d24] select-none @max-sm/trace:hidden"
           >
             <div className={cn(trackBox, "inset-y-0")}>
@@ -772,7 +797,7 @@ export function AgentTrace({
           </ol>
 
           <div aria-hidden="true" className={cn(trackBox, "pointer-events-none inset-y-0")}>
-            <div className="relative h-full w-full" style={{ transform: "translateX(calc(var(--t,0) * 100%))" }}>
+            <div ref={playheadRef} className="relative h-full w-full" style={{ transform: `translateX(${initialPct})` }}>
               <span className="absolute inset-y-0 w-px bg-[#638cff]/65" />
               <span className="absolute top-0 size-1.5 -translate-x-[2.5px] rotate-45 bg-[#638cff]" />
             </div>
@@ -784,7 +809,8 @@ export function AgentTrace({
             onPointerMove={onOverlayPointerMove}
             onPointerUp={onOverlayPointerUp}
             onPointerCancel={onOverlayPointerCancel}
-            className={cn(trackBox, "inset-y-0 cursor-ew-resize touch-pan-y select-none")}
+            onLostPointerCapture={onOverlayPointerCancel}
+            className={cn(trackBox, "inset-y-0 select-none [touch-action:pan-x_pan-y] [@media(pointer:fine)]:cursor-ew-resize")}
           />
         </div>
       </div>
@@ -823,18 +849,20 @@ export function AgentTrace({
             onPointerMove={onScrubMove}
             onPointerUp={onScrubUp}
             onPointerCancel={onScrubUp}
+            onLostPointerCapture={onScrubUp}
             onKeyDown={onRailKeyDown}
             className="relative h-11 flex-1 cursor-ew-resize touch-none rounded-md outline-none select-none focus-visible:ring-2 focus-visible:ring-[#638cff] [@media(pointer:fine)]:h-8"
           >
             <div className="absolute inset-x-1.5 top-1/2 h-1 -translate-y-1/2 overflow-hidden rounded-full bg-white/[0.1]">
               <div
+                ref={sliderFillRef}
                 aria-hidden="true"
                 className="h-full w-full origin-left bg-[#638cff]"
-                style={{ transform: "scaleX(var(--t,0))" }}
+                style={{ transform: `scaleX(${initialRatio.toFixed(5)})` }}
               />
             </div>
             <div aria-hidden="true" className="pointer-events-none absolute inset-y-0 right-1.5 left-1.5">
-              <div className="relative h-full w-full" style={{ transform: "translateX(calc(var(--t,0) * 100%))" }}>
+              <div ref={sliderThumbRef} className="relative h-full w-full" style={{ transform: `translateX(${initialPct})` }}>
                 <span className="absolute top-1/2 size-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-[#111216] bg-[#638cff]" />
               </div>
             </div>

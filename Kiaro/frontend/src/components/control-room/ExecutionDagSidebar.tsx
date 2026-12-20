@@ -1,11 +1,39 @@
 import { useEffect, useMemo, useState } from "react";
+import { createPortal } from "react-dom";
 import { CaretRight, GitBranch, X } from "@phosphor-icons/react";
-import { AnimatePresence, motion, useReducedMotion } from "motion/react";
+import { AnimatePresence, motion, useIsPresent, useReducedMotion } from "motion/react";
 import type { TelemetryTrace } from "@/types/kairo";
 import { getPlanLabel } from "@/lib/dagMapper";
 import { mapTraceToTimeline } from "@/lib/timelineMapper";
 import { AgentTrace } from "@/components/ui/agent-trace";
 import { cn } from "@/lib/utils";
+
+const DRAWER_EASE = [0.32, 0.72, 0, 1] as const;
+const STEP_EASE = [0.23, 1, 0.32, 1] as const;
+
+function DagScrim({ onClose, reduceMotion }: { onClose: () => void; reduceMotion: boolean }) {
+  const isPresent = useIsPresent();
+  return (
+    <motion.div
+      aria-hidden="true"
+      initial={reduceMotion ? false : { opacity: 0 }}
+      animate={{ opacity: 1, transition: { duration: reduceMotion ? 0.1 : 0.24, ease: DRAWER_EASE } }}
+      exit={{
+        opacity: 0,
+        pointerEvents: "none",
+        transition: {
+          opacity: { duration: reduceMotion ? 0.1 : 0.2, ease: DRAWER_EASE },
+          pointerEvents: { duration: 0 },
+        },
+      }}
+      onClick={isPresent ? onClose : undefined}
+      className={cn(
+        "fixed inset-0 bg-black/50 backdrop-blur-[10px] backdrop-saturate-75",
+        !isPresent && "pointer-events-none"
+      )}
+    />
+  );
+}
 
 interface ExecutionDagSidebarProps {
   trace: TelemetryTrace | null;
@@ -61,30 +89,57 @@ export function ExecutionDagSidebar({ trace, onClose }: ExecutionDagSidebarProps
     setSelectedSpanId(orderedIds[nextIdx]);
   };
 
-  return (
+  const overlay = (
     <AnimatePresence>
       {trace && timeline && (
-        <div className="fixed inset-0 z-50 flex justify-end">
+        <motion.div
+          key="execution-dag-overlay"
+          initial="hidden"
+          animate="visible"
+          exit="exit"
+          variants={{
+            hidden: { pointerEvents: "auto" },
+            visible: {
+              pointerEvents: "auto",
+              transition: { pointerEvents: { duration: 0 } },
+            },
+            exit: {
+              pointerEvents: "none",
+              transition: {
+                duration: reduceMotion ? 0.1 : 0.2,
+                ease: DRAWER_EASE,
+                pointerEvents: { duration: 0 },
+              },
+            },
+          }}
+          className="fixed inset-0 z-50 flex justify-end"
+        >
           {/* Out-of-Focus Camera Depth Scrim */}
-          <motion.div
-            aria-hidden="true"
-            initial={reduceMotion ? false : { opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={reduceMotion ? undefined : { opacity: 0 }}
-            transition={{ duration: 0.2 }}
-            onClick={onClose}
-            className="fixed inset-0 bg-black/50 backdrop-blur-[10px] backdrop-saturate-75"
-          />
+          <DagScrim onClose={onClose} reduceMotion={!!reduceMotion} />
 
           {/* Full-screen on mobile, 70% Right Slide-Over Rounded Waterfall Pane on md+ */}
           <motion.aside
             role="dialog"
             aria-modal="true"
             aria-label="Execution DAG waterfall"
-            initial={reduceMotion ? false : { x: "100%" }}
-            animate={{ x: 0 }}
-            exit={reduceMotion ? undefined : { x: "100%" }}
-            transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
+            initial={reduceMotion ? { opacity: 0 } : { x: "100%" }}
+            animate={
+              reduceMotion
+                ? { opacity: 1, transition: { duration: 0.12 } }
+                : { x: 0, transition: { duration: 0.28, ease: DRAWER_EASE } }
+            }
+            exit={
+              reduceMotion
+                ? { opacity: 0, pointerEvents: "none", transition: { opacity: { duration: 0.1 }, pointerEvents: { duration: 0 } } }
+                : {
+                    x: "100%",
+                    pointerEvents: "none",
+                    transition: {
+                      x: { duration: 0.2, ease: DRAWER_EASE },
+                      pointerEvents: { duration: 0 },
+                    },
+                  }
+            }
             className="relative z-10 flex h-[100dvh] w-full flex-col overflow-hidden border-[#242834] bg-[#131418] md:my-3 md:mr-3 md:h-[calc(100dvh-1.5rem)] md:w-[70vw] md:min-w-[680px] md:max-w-[1120px] md:rounded-[20px] md:border"
           >
             {/* Pane Header */}
@@ -238,16 +293,14 @@ export function ExecutionDagSidebar({ trace, onClose }: ExecutionDagSidebarProps
                 {/* Left 7 cols: Engaging Plain-English Step Details */}
                 <div className={cn("lg:col-span-7", mobilePane !== "details" && "hidden lg:block")}>
                   {activeDetail && (
-                    <AnimatePresence mode="wait" initial={false}>
-                      <motion.section
-                        key={activeDetail.id}
-                        aria-label="Selected step details"
-                        initial={reduceMotion ? false : { opacity: 0, y: 4 }}
-                        animate={{ opacity: 1, y: 0 }}
-                        exit={reduceMotion ? undefined : { opacity: 0, y: -4 }}
-                        transition={{ duration: 0.14 }}
-                        className="flex h-full flex-col rounded-[12px] border border-[#242834] bg-[#16181e] p-4"
-                      >
+                    <motion.section
+                      key={activeDetail.id}
+                      aria-label="Selected step details"
+                      initial={reduceMotion ? false : { opacity: 0, y: 4 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      transition={{ duration: 0.12, ease: STEP_EASE }}
+                      className="flex h-full flex-col rounded-[12px] border border-[#242834] bg-[#16181e] p-4"
+                    >
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div className="flex min-w-0 items-center gap-2">
                             <span className="truncate text-[11.5px] font-medium text-[#828794]">
@@ -336,8 +389,7 @@ export function ExecutionDagSidebar({ trace, onClose }: ExecutionDagSidebarProps
                             ))}
                           </dl>
                         )}
-                      </motion.section>
-                    </AnimatePresence>
+                    </motion.section>
                   )}
                 </div>
 
@@ -411,8 +463,11 @@ export function ExecutionDagSidebar({ trace, onClose }: ExecutionDagSidebarProps
               </div>
             </div>
           </motion.aside>
-        </div>
+        </motion.div>
       )}
     </AnimatePresence>
   );
+
+  if (typeof document === "undefined") return null;
+  return createPortal(overlay, document.body);
 }
