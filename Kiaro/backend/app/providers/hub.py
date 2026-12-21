@@ -1,6 +1,7 @@
 """Live provider clients with persistent HTTP keep-alive, EWMA ledger, and Groq WAF hygiene."""
 from __future__ import annotations
 
+import base64
 import json
 import math
 import threading
@@ -282,37 +283,110 @@ class ProviderHub:
                 error=str(exc)[:120],
             )
 
+    def call_groq_stt_verbose(
+        self,
+        audio_bytes: bytes,
+        *,
+        filename: str = "speech.wav",
+        content_type: str = "audio/wav",
+        model: str = "whisper-large-v3-turbo",
+        language: str | None = "en",
+        prompt: str | None = None,
+        timeout: float = 15.0,
+    ) -> dict[str, Any]:
+        """Call Groq OpenAI-compatible audio transcription endpoint with verbose_json metadata."""
+        if not self._settings.groq_api_key or "your_" in self._settings.groq_api_key:
+            raise RuntimeError("Groq API key not configured")
+        url = "https://api.groq.com/openai/v1/audio/transcriptions"
+        headers = {"Authorization": f"Bearer {self._settings.groq_api_key}"}
+        clean_mime = (content_type or "audio/wav").split(";")[0].strip() or "audio/wav"
+        files = {"file": (filename, audio_bytes, clean_mime)}
+        data: dict[str, str] = {
+            "model": model,
+            "response_format": "verbose_json",
+            "temperature": "0",
+        }
+        if language:
+            data["language"] = language
+        if prompt:
+            data["prompt"] = prompt[:800]
+
+        last_err = ""
+        for attempt in range(2):
+            resp = self._session().post(url, headers=headers, files=files, data=data, timeout=timeout)
+            if resp.status_code == 200:
+                body = resp.json()
+                return body if isinstance(body, dict) else {"text": str(body)}
+            last_err = f"HTTP {resp.status_code}: {resp.text[:200]}"
+            if resp.status_code in (429, 500, 502, 503, 504) and attempt == 0:
+                retry_hdr = resp.headers.get("retry-after")
+                try:
+                    delay = min(max(float(retry_hdr), 0.2), 1.2) if retry_hdr else 0.45
+                except ValueError:
+                    delay = 0.45
+                time.sleep(delay)
+                continue
+            raise RuntimeError(last_err)
+        raise RuntimeError(last_err or "Groq STT failed")
+
+    def call_cloudflare_stt(
+        self,
+        audio_bytes: bytes,
+        *,
+        language: str | None = "en",
+        prompt: str | None = None,
+        timeout: float = 15.0,
+    ) -> dict[str, Any]:
+        """Cross-provider free fallback using Cloudflare Workers AI @cf/openai/whisper-large-v3-turbo."""
+        acct = self._settings.cloudflare_account_id
+        token = self._settings.cloudflare_api_token
+        if not acct or not token or "your_" in token:
+            raise RuntimeError("Cloudflare Workers AI credentials not configured")
+        url = f"https://api.cloudflare.com/client/v4/accounts/{acct}/ai/run/@cf/openai/whisper-large-v3-turbo"
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        }
+        payload: dict[str, Any] = {
+            "audio": base64.b64encode(audio_bytes).decode("ascii"),
+            "task": "transcribe",
+            "vad_filter": True,
+        }
+        if language:
+            payload["language"] = language
+        if prompt:
+            payload["initial_prompt"] = prompt[:800]
+
+        resp = self._session().post(url, headers=headers, json=payload, timeout=timeout)
+        if resp.status_code != 200:
+            raise RuntimeError(f"Cloudflare STT HTTP {resp.status_code}: {resp.text[:200]}")
+        body = resp.json()
+        result = body.get("result") if isinstance(body, dict) else None
+        if isinstance(result, dict):
+            return result
+        return {"text": str(body.get("text") or "") if isinstance(body, dict) else ""}
+
     def call_groq_stt(
         self,
         audio_bytes: bytes,
         filename: str = "audio.webm",
         content_type: str = "audio/webm",
+        *,
+        language: str | None = "en",
+        kb_titles: list[str] | None = None,
+        hint: str | None = None,
     ) -> tuple[str, STTTelemetry]:
-        url = "https://api.groq.com/openai/v1/audio/transcriptions"
-        headers = {"Authorization": f"Bearer {self._settings.groq_api_key}"}
-        clean_mime = (content_type or "audio/webm").split(";")[0].strip() or "audio/webm"
-        files = {"file": (filename, audio_bytes, clean_mime)}
-        data = {"model": "whisper-large-v3-turbo", "response_format": "verbose_json", "language": "en"}
-        last_err = ""
-        for attempt in range(2):
-            resp = self._session().post(url, headers=headers, files=files, data=data, timeout=15.0)
-            if resp.status_code == 200:
-                body = resp.json()
-                segs = body.get("segments") or []
-                avg_lp = sum(float(s.get("avg_logprob", -0.2)) for s in segs) / len(segs) if segs else -0.2
-                nsp = max((float(s.get("no_speech_prob", 0.02)) for s in segs), default=0.02)
-                dur = float(body.get("duration") or 0.0)
-                return str(body.get("text") or "").strip(), STTTelemetry(
-                    avg_logprob=round(avg_lp, 3),
-                    no_speech_prob=round(nsp, 3),
-                    duration_s=round(dur, 2),
-                )
-            last_err = f"HTTP {resp.status_code}: {resp.text[:200]}"
-            if resp.status_code in (429, 500, 502, 503, 504) and attempt == 0:
-                time.sleep(0.4)
-                continue
-            raise RuntimeError(last_err)
-        raise RuntimeError(last_err or "Groq STT failed")
+        """Run adaptive 3-tier STT (WAV DSP -> Groq Turbo -> Groq Large v3 -> Cloudflare Whisper)."""
+        from app.audio.stt import AdaptiveSTTEngine
+
+        return AdaptiveSTTEngine(self).transcribe(
+            audio_bytes,
+            filename=filename,
+            content_type=content_type,
+            language=language,
+            kb_titles=kb_titles,
+            hint=hint,
+        )
 
     def call_clef(
         self,

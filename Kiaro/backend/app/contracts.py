@@ -57,6 +57,11 @@ class STTTelemetry(BaseModel):
     no_speech_prob: float = 0.02
     duration_s: float = 0.0
     engine: str = "groq_whisper_turbo"
+    language: str = "en"
+    escalated: bool = False
+    compression_ratio: float = 1.0
+    speech_ratio: float = 1.0
+    filtered_segments: int = 0
 
 
 class SecurityVerdict(BaseModel):

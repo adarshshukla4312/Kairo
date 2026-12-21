@@ -155,3 +155,70 @@ def test_static_spa_serving_and_path_traversal_guard(tmp_path: Path) -> None:
 
     r_trav = client.get("/%2e%2e/secret.txt")
     assert "TOP_SECRET" not in r_trav.text
+
+
+def test_audio_transcribe_endpoint_adaptive_and_validation(tmp_path: Path) -> None:
+    import wave
+
+    import numpy as np
+    from tests.test_stt import FakeSTTHub, _make_wav, _speech_burst
+
+    hub = FakeSTTHub(
+        turbo_resp={
+            "language": "en",
+            "duration": 0.8,
+            "text": "How should I clean SpectoV DefXV smart glasses?",
+            "segments": [
+                {
+                    "text": "How should I clean SpectoV DefXV smart glasses?",
+                    "avg_logprob": -0.16,
+                    "no_speech_prob": 0.02,
+                    "compression_ratio": 1.05,
+                }
+            ],
+        }
+    )
+    guard = FakePromptGuard(input_prob=0.01)
+    gates = FakeGateBundle(EmbeddingGateScores(p_simple=0.96, p_web=0.01, simple_passed=True, gates_loaded=True))
+    media = MediaStore()
+    store = TraceStore(tmp_path / "test_stt_traces.db")
+    orch = KairoOrchestrator(hub=hub, guard=guard, gates=gates, media_store=media)  # type: ignore[arg-type]
+    baselines = BaselineRunner(hub=hub, guard=guard)  # type: ignore[arg-type]
+    app = create_app(
+        orchestrator=orch,
+        baselines=baselines,
+        trace_store=store,
+        media_store=media,
+        hub=hub,
+        gates=gates,
+    )
+    client = TestClient(app)
+
+    # Empty audio -> 400
+    r_empty = client.post("/api/v1/audio/transcribe", files={"file": ("empty.wav", b"", "audio/wav")})
+    assert r_empty.status_code == 400
+
+    # Pure silence WAV -> local silence gate (0 upstream calls)
+    silent_wav = _make_wav(np.zeros(16_000, dtype=np.float32))
+    r_silent = client.post("/api/v1/audio/transcribe", files={"file": ("silent.wav", silent_wav, "audio/wav")})
+    assert r_silent.status_code == 200
+    assert r_silent.json()["text"] == ""
+    assert r_silent.json()["stt"]["engine"] == "local_silence_gate"
+    assert len(hub.calls) == 0
+
+    # Real speech WAV with mismatched extension/MIME + language=auto + hint
+    speech_wav = _make_wav(_speech_burst(speech_s=0.8), sample_rate=44_100)
+    r_ok = client.post(
+        "/api/v1/audio/transcribe",
+        files={"file": ("clip.webm", speech_wav, "audio/webm")},
+        data={"language": "auto", "hint": "smart glasses"},
+    )
+    assert r_ok.status_code == 200
+    body = r_ok.json()
+    assert body["text"] == "How should I clean SpectoV DefXV smart glasses?"
+    assert body["stt"]["engine"] == "groq_whisper_turbo"
+    assert hub.calls[0]["filename"] == "clip.wav"
+    assert hub.calls[0]["content_type"] == "audio/wav"
+    assert hub.calls[0]["language"] is None
+    assert "smart glasses" in (hub.calls[0]["prompt"] or "")
+    _ = wave  # keep explicit verification import tidy

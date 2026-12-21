@@ -18,6 +18,11 @@ export interface STTTelemetry {
   no_speech_prob: number;
   duration_s: number;
   engine: string;
+  language?: string;
+  escalated?: boolean;
+  compression_ratio?: number;
+  speech_ratio?: number;
+  filtered_segments?: number;
 }
 
 export interface SecurityVerdict {

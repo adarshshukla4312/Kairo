@@ -32,17 +32,81 @@ export async function uploadMedia(blob: Blob, filename = "frame.webp"): Promise<
   return res.json();
 }
 
-export async function transcribeAudio(blob: Blob): Promise<{ text: string; stt: STTTelemetry }> {
-  const fd = new FormData();
-  const mime = (blob.type || "audio/webm").toLowerCase();
-  const ext = mime.includes("mp4") ? "mp4" : mime.includes("ogg") ? "ogg" : mime.includes("wav") ? "wav" : "webm";
-  fd.append("file", blob, `speech.${ext}`);
-  const res = await fetch("/api/v1/audio/transcribe", { method: "POST", body: fd });
-  if (!res.ok) {
-    const detail = await res.text().catch(() => "");
-    throw new Error(`STT failed (${res.status}): ${detail.slice(0, 140)}`);
+export interface TranscribeAudioOptions {
+  language?: string;
+  hint?: string;
+  signal?: AbortSignal;
+}
+
+export async function transcribeAudio(
+  blob: Blob,
+  options: TranscribeAudioOptions = {}
+): Promise<{ text: string; stt: STTTelemetry }> {
+  const mime = (blob.type || "audio/wav").toLowerCase();
+  const ext = mime.includes("wav")
+    ? "wav"
+    : mime.includes("mp4") || mime.includes("m4a") || mime.includes("aac")
+      ? "m4a"
+      : mime.includes("ogg")
+        ? "ogg"
+        : mime.includes("flac")
+          ? "flac"
+          : "webm";
+
+  const makeFormData = () => {
+    const fd = new FormData();
+    fd.append("file", blob, `speech.${ext}`);
+    if (options.language) {
+      fd.append("language", options.language);
+    }
+    if (options.hint) {
+      fd.append("hint", options.hint.slice(0, 120));
+    }
+    return fd;
+  };
+
+  let lastError: Error | null = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (options.signal?.aborted) {
+      throw new DOMException("Aborted", "AbortError");
+    }
+    const ctrl = new AbortController();
+    const onParentAbort = () => ctrl.abort();
+    options.signal?.addEventListener("abort", onParentAbort, { once: true });
+    const timeoutId = window.setTimeout(() => ctrl.abort(), 25_000);
+
+    try {
+      const res = await fetch("/api/v1/audio/transcribe", {
+        method: "POST",
+        body: makeFormData(),
+        signal: ctrl.signal,
+      });
+      if (res.ok) {
+        return await res.json();
+      }
+      const detail = await res.text().catch(() => "");
+      lastError = new Error(`STT failed (${res.status}): ${detail.slice(0, 140)}`);
+      const retryable = res.status === 429 || res.status >= 500;
+      if (!retryable || attempt === 1) {
+        throw lastError;
+      }
+    } catch (err) {
+      if (options.signal?.aborted) {
+        throw err;
+      }
+      lastError = err instanceof Error ? err : new Error("Network error during transcription");
+      if (attempt === 1) {
+        throw lastError;
+      }
+    } finally {
+      window.clearTimeout(timeoutId);
+      options.signal?.removeEventListener("abort", onParentAbort);
+    }
+
+    await new Promise<void>((resolve) => window.setTimeout(resolve, 400));
   }
-  return res.json();
+
+  throw lastError ?? new Error("STT failed");
 }
 
 export async function streamInfer(

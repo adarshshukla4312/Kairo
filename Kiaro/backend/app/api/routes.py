@@ -6,10 +6,11 @@ import concurrent.futures
 import json
 from typing import Any
 
-from fastapi import APIRouter, File, HTTPException, Response, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Response, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from app.audio.stt import MAX_AUDIO_BYTES, AdaptiveSTTEngine
 from app.baselines.runners import BaselineRunner
 from app.config import Settings
 from app.contracts import (
@@ -130,18 +131,34 @@ def build_router(
         return {"media_id": media_id, "raw_kb": max(1, round(len(raw) / 1024))}
 
     @router.post("/audio/transcribe")
-    async def transcribe_audio(file: UploadFile = File(...)) -> dict[str, Any]:
+    async def transcribe_audio(
+        file: UploadFile = File(...),
+        language: str = Form(default="en"),
+        hint: str = Form(default=""),
+    ) -> dict[str, Any]:
         raw = await file.read()
         if not raw:
             raise HTTPException(status_code=400, detail="Empty audio upload")
-        if not hasattr(hub, "call_groq_stt"):
+        if len(raw) > MAX_AUDIO_BYTES:
+            raise HTTPException(status_code=413, detail="Audio upload exceeds 24 MB limit")
+        if not (hasattr(hub, "call_groq_stt_verbose") or hasattr(hub, "call_groq_stt") or hasattr(hub, "call_cloudflare_stt")):
             raise HTTPException(status_code=501, detail="STT provider unavailable")
+        kb_titles = rag_store.list_titles() if rag_store is not None and hasattr(rag_store, "list_titles") else None
+        engine = AdaptiveSTTEngine(hub)
         try:
-            text, stt = hub.call_groq_stt(
+            text, stt = await asyncio.to_thread(
+                engine.transcribe,
                 raw,
                 filename=file.filename or "audio.webm",
                 content_type=file.content_type or "audio/webm",
+                language=language,
+                kb_titles=kb_titles,
+                hint=hint,
             )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except OverflowError as exc:
+            raise HTTPException(status_code=413, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"STT upstream error: {exc}") from exc
         return {"text": text, "stt": stt.model_dump()}

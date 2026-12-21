@@ -11,6 +11,7 @@ import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import {
   ArrowUp,
   CaretDown,
+  Globe,
   Microphone,
   Plus,
   SlidersHorizontal,
@@ -19,6 +20,11 @@ import {
   X,
 } from "@phosphor-icons/react";
 import { transcribeAudio, uploadMedia } from "../../api/client";
+import {
+  type CaptureTriggerMode,
+  type SpeechPhase,
+  VoiceCaptureController,
+} from "../../lib/voiceCapture";
 import type { InputMode, STTTelemetry } from "../../types/kairo";
 import { KairoOrb, type OrbMode } from "./KairoOrb";
 import { KairoPillFluid } from "./KairoPillFluid";
@@ -178,6 +184,16 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
   const [expanded, setExpanded] = useState(false);
   const [videoArmed, setVideoArmed] = useState(false);
   const [listeningMode, setListeningMode] = useState<"none" | "voice" | "video">("none");
+  const [speechPhase, setSpeechPhase] = useState<SpeechPhase>("waiting");
+  const [captureTrigger, setCaptureTrigger] = useState<CaptureTriggerMode>("handsfree");
+  const [sttLang, setSttLang] = useState<"en" | "auto">(() => {
+    if (typeof window === "undefined") return "en";
+    try {
+      return window.localStorage.getItem("kairo.stt.lang") === "auto" ? "auto" : "en";
+    } catch {
+      return "en";
+    }
+  });
   const [isTranscribing, setIsTranscribing] = useState(false);
   const [voiceNotice, setVoiceNotice] = useState<string | null>(null);
   const [attachments, setAttachments] = useState<AttachedImage[]>([]);
@@ -191,30 +207,47 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
   const audioBandsRef = useRef<number[]>([0.2, 0.3, 0.25, 0.2, 0.15]);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const mediaRecRef = useRef<MediaRecorder | null>(null);
-  const recMimeRef = useRef<string>("audio/webm");
-  const audioChunksRef = useRef<Blob[]>([]);
-  const audioCtxRef = useRef<AudioContext | null>(null);
-  const audioStreamRef = useRef<MediaStream | null>(null);
-  const bandRafRef = useRef<number>(0);
+  const captureCtrlRef = useRef<VoiceCaptureController | null>(null);
+  const sttAbortRef = useRef<AbortController | null>(null);
   const capturedFrameRef = useRef<CapturedFrameInfo | null>(null);
   const videoStageRef = useRef<KairoVideoStageHandle | null>(null);
 
   // Synchronous capture refs prevent Hold-Space race conditions & stale closures
   const captureActiveRef = useRef(false);
   const captureTokenRef = useRef(0);
-  const captureStartMsRef = useRef(0);
+  const captureTriggerRef = useRef<CaptureTriggerMode>("handsfree");
   const listeningModeRef = useRef<"none" | "voice" | "video">("none");
   const isTranscribingRef = useRef(false);
   const isRunningRef = useRef(isRunning);
   const videoArmedRef = useRef(videoArmed);
+  const sttLangRef = useRef<"en" | "auto">(sttLang);
   const spaceHeldRef = useRef(false);
   const noticeTimerRef = useRef<number | null>(null);
   const onSubmitRef = useRef(onSubmit);
 
   isRunningRef.current = isRunning;
   videoArmedRef.current = videoArmed;
+  sttLangRef.current = sttLang;
   onSubmitRef.current = onSubmit;
+
+  const getCaptureController = useCallback(() => {
+    if (!captureCtrlRef.current) {
+      captureCtrlRef.current = new VoiceCaptureController();
+    }
+    return captureCtrlRef.current;
+  }, []);
+
+  const toggleSttLang = useCallback(() => {
+    setSttLang((prev) => {
+      const next = prev === "en" ? "auto" : "en";
+      try {
+        window.localStorage.setItem("kairo.stt.lang", next);
+      } catch {
+        // ignore storage restrictions
+      }
+      return next;
+    });
+  }, []);
 
   const isFluidCapsule = isRunning || isTranscribing;
   const isVoicePill = listeningMode !== "none" || isTranscribing;
@@ -238,6 +271,8 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
     return () => {
       mql.removeEventListener("change", onChange);
       if (noticeTimerRef.current) window.clearTimeout(noticeTimerRef.current);
+      sttAbortRef.current?.abort();
+      captureCtrlRef.current?.dispose();
     };
   }, []);
 
@@ -245,19 +280,16 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
     capturedFrameRef.current = frame;
   }, []);
 
-  const stopVoiceCapture = async (submitResult: boolean) => {
+  const stopVoiceCapture = async (
+    submitResult: boolean,
+    reason: "manual" | "auto_silence" | "auto_timeout" | "auto_max" = "manual"
+  ) => {
     if (!captureActiveRef.current) return;
     captureActiveRef.current = false;
     captureTokenRef.current += 1;
 
-    cancelAnimationFrame(bandRafRef.current);
-    audioBandsRef.current[0] = 0.2;
-    audioBandsRef.current[1] = 0.3;
-    audioBandsRef.current[2] = 0.25;
-    audioBandsRef.current[3] = 0.2;
-    audioBandsRef.current[4] = 0.15;
     const wasVideo = listeningModeRef.current === "video";
-    const elapsedMs = performance.now() - captureStartMsRef.current;
+    const wasHold = captureTriggerRef.current === "hold";
 
     // Capture a fresh frame from the live video stream BEFORE deactivating KairoVideoStage
     const finalFramePromise =
@@ -265,158 +297,163 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
         ? videoStageRef.current.captureFrame(true)
         : Promise.resolve(null);
 
-    if (!submitResult || !wasVideo) {
+    const tailGraceMs = !submitResult
+      ? 0
+      : reason === "auto_silence" || reason === "auto_max"
+        ? 0
+        : wasHold
+          ? 200
+          : 110;
+
+    if (!submitResult) {
       listeningModeRef.current = "none";
       setListeningMode("none");
+      setSpeechPhase("waiting");
     }
 
-    const rec = mediaRecRef.current;
-    mediaRecRef.current = null;
-
-    if (rec && rec.state !== "inactive") {
-      await new Promise<void>((resolve) => {
-        rec.onstop = () => resolve();
-        try {
-          rec.stop();
-        } catch {
-          resolve();
-        }
-      });
-    }
-
+    const captureRes = await getCaptureController().stop({ submit: submitResult, tailGraceMs });
     const finalFrame = await finalFramePromise;
-    if (submitResult && wasVideo) {
-      listeningModeRef.current = "none";
-      setListeningMode("none");
-    }
 
-    audioStreamRef.current?.getTracks().forEach((t) => t.stop());
-    audioStreamRef.current = null;
-    await audioCtxRef.current?.close().catch(() => undefined);
-    audioCtxRef.current = null;
+    listeningModeRef.current = "none";
+    setListeningMode("none");
+    setSpeechPhase("waiting");
 
-    const chunks = audioChunksRef.current;
-    audioChunksRef.current = [];
     if (!submitResult) {
       capturedFrameRef.current = null;
+      if (reason === "auto_timeout") {
+        showNotice("No speech detected — tap Mic when you're ready");
+      }
       return;
     }
 
-    const blob = new Blob(chunks, { type: recMimeRef.current || "audio/webm" });
-    if (elapsedMs < 260 || blob.size < 600) {
+    if (!captureRes || !captureRes.hadSpeech || captureRes.blob.size === 0) {
       capturedFrameRef.current = null;
-      showNotice("Speak a bit longer, then release or tap Stop");
+      showNotice("Didn't hear any speech — try speaking a bit closer");
       return;
     }
 
     isTranscribingRef.current = true;
     setIsTranscribing(true);
+    const sttCtrl = new AbortController();
+    sttAbortRef.current = sttCtrl;
+
     try {
-      const { text: transcript, stt } = await transcribeAudio(blob);
-      if (transcript.trim()) {
-        const frame = finalFrame ?? capturedFrameRef.current;
+      const { text: transcript, stt } = await transcribeAudio(captureRes.blob, {
+        language: sttLangRef.current,
+        hint: wasVideo ? "live camera visual object description" : undefined,
+        signal: sttCtrl.signal,
+      });
+      const clean = transcript.trim();
+      if (!clean) {
         capturedFrameRef.current = null;
-        onSubmitRef.current({
-          query: transcript.trim(),
-          input_mode: wasVideo ? "voice_video" : "voice",
-          media_id: wasVideo ? (frame?.mediaId ?? null) : null,
-          media_ids: wasVideo && frame?.mediaId ? [frame.mediaId] : [],
-          has_captured_frame: wasVideo && Boolean(frame?.mediaId),
-          images:
-            wasVideo && frame
-              ? [{ previewUrl: frame.previewUrl, kb: frame.kb, label: "Live camera frame" }]
-              : undefined,
-          stt,
-        });
-      } else {
-        capturedFrameRef.current = null;
-        showNotice("No speech detected — try again");
+        showNotice("Didn't catch clear speech — try speaking a bit closer");
+        return;
       }
-    } catch {
+
+      const frame = finalFrame ?? capturedFrameRef.current;
       capturedFrameRef.current = null;
-      showNotice("Couldn't transcribe voice — check mic and try again");
+
+      // Low-confidence safety net: let user review/edit instead of blindly submitting garbled STT
+      const lowConfidence = stt.avg_logprob < -0.75 || stt.no_speech_prob >= 0.55;
+      if (lowConfidence) {
+        setText(clean);
+        if (wasVideo && frame) {
+          setAttachments((prev) => [
+            ...prev,
+            {
+              id: Math.random().toString(36).slice(2),
+              previewUrl: frame.previewUrl,
+              mediaId: frame.mediaId,
+              kb: frame.kb,
+              uploading: false,
+              name: "Live camera frame",
+            },
+          ]);
+        }
+        setExpanded(true);
+        showNotice("Low audio clarity — review or tap Send");
+        window.setTimeout(() => textareaRef.current?.focus(), 80);
+        return;
+      }
+
+      onSubmitRef.current({
+        query: clean,
+        input_mode: wasVideo ? "voice_video" : "voice",
+        media_id: wasVideo ? (frame?.mediaId ?? null) : null,
+        media_ids: wasVideo && frame?.mediaId ? [frame.mediaId] : [],
+        has_captured_frame: wasVideo && Boolean(frame?.mediaId),
+        images:
+          wasVideo && frame
+            ? [{ previewUrl: frame.previewUrl, kb: frame.kb, label: "Live camera frame" }]
+            : undefined,
+        stt,
+      });
+    } catch (err) {
+      capturedFrameRef.current = null;
+      if ((err as Error | undefined)?.name !== "AbortError") {
+        showNotice("Couldn't transcribe voice — check connection and try again");
+      }
     } finally {
+      if (sttAbortRef.current === sttCtrl) {
+        sttAbortRef.current = null;
+      }
       isTranscribingRef.current = false;
       setIsTranscribing(false);
     }
   };
 
-  const startVoiceCapture = async () => {
+  const startVoiceCapture = async (triggerMode: CaptureTriggerMode = "handsfree") => {
     if (isRunningRef.current || captureActiveRef.current || isTranscribingRef.current) return;
     captureActiveRef.current = true;
     captureTokenRef.current += 1;
     const token = captureTokenRef.current;
-    captureStartMsRef.current = performance.now();
+    captureTriggerRef.current = triggerMode;
+    setCaptureTrigger(triggerMode);
 
     const mode = videoArmedRef.current ? "video" : "voice";
     listeningModeRef.current = mode;
     setListeningMode(mode);
+    setSpeechPhase("waiting");
     setMobileOrbFirst(false);
     setVoiceNotice(null);
     capturedFrameRef.current = null;
-    audioChunksRef.current = [];
 
-    try {
-      if (!navigator.mediaDevices?.getUserMedia) {
-        captureActiveRef.current = false;
-        listeningModeRef.current = "none";
-        setListeningMode("none");
-        showNotice("Microphone requires HTTPS or localhost");
-        return;
-      }
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      if (!captureActiveRef.current || captureTokenRef.current !== token) {
-        stream.getTracks().forEach((t) => t.stop());
-        return;
-      }
-      audioStreamRef.current = stream;
+    const controller = getCaptureController();
+    // Unlock AudioContext synchronously in gesture before awaiting mic permissions (iOS Safari)
+    controller.primeInGesture();
 
-      const preferredTypes = [
-        "audio/webm;codecs=opus",
-        "audio/webm",
-        "audio/mp4",
-        "audio/ogg;codecs=opus",
-      ];
-      const chosenMime =
-        typeof MediaRecorder !== "undefined"
-          ? preferredTypes.find((t) => MediaRecorder.isTypeSupported(t)) || ""
-          : "";
-      const rec = chosenMime ? new MediaRecorder(stream, { mimeType: chosenMime }) : new MediaRecorder(stream);
-      recMimeRef.current = rec.mimeType || chosenMime || "audio/webm";
-      mediaRecRef.current = rec;
-      rec.ondataavailable = (ev) => {
-        if (ev.data.size > 0) audioChunksRef.current.push(ev.data);
-      };
-      rec.start();
+    const started = await controller.start({
+      triggerMode,
+      isVideo: mode === "video",
+      audioBandsRef,
+      onSpeechPhase: (phase) => {
+        if (captureActiveRef.current && captureTokenRef.current === token) {
+          setSpeechPhase(phase);
+        }
+      },
+      onAutoStop: (reason) => {
+        if (!captureActiveRef.current || captureTokenRef.current !== token) return;
+        spaceHeldRef.current = false;
+        if (reason === "timeout_silent") {
+          void stopVoiceRef.current(false, "auto_timeout");
+        } else if (reason === "max_duration") {
+          void stopVoiceRef.current(true, "auto_max");
+        } else {
+          void stopVoiceRef.current(true, "auto_silence");
+        }
+      },
+      onError: (msg) => {
+        if (captureTokenRef.current === token) {
+          showNotice(msg);
+        }
+      },
+    });
 
-      const AudioCtx =
-        window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      const ctx = new AudioCtx();
-      audioCtxRef.current = ctx;
-      await ctx.resume().catch(() => undefined);
-      const src = ctx.createMediaStreamSource(stream);
-      const analyser = ctx.createAnalyser();
-      analyser.fftSize = 32;
-      src.connect(analyser);
-      const data = new Uint8Array(analyser.frequencyBinCount);
-
-      const pump = () => {
-        if (!captureActiveRef.current) return;
-        analyser.getByteFrequencyData(data);
-        const bands = audioBandsRef.current;
-        bands[0] = (data[1] || 20) / 255;
-        bands[1] = (data[3] || 25) / 255;
-        bands[2] = (data[5] || 25) / 255;
-        bands[3] = (data[7] || 20) / 255;
-        bands[4] = (data[9] || 15) / 255;
-        bandRafRef.current = requestAnimationFrame(pump);
-      };
-      bandRafRef.current = requestAnimationFrame(pump);
-    } catch {
+    if (!started && captureTokenRef.current === token) {
       captureActiveRef.current = false;
       listeningModeRef.current = "none";
       setListeningMode("none");
-      showNotice("Microphone unavailable — check browser mic permissions");
+      setSpeechPhase("waiting");
     }
   };
 
@@ -428,8 +465,8 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
   useImperativeHandle(
     ref,
     () => ({
-      startVoice: () => void startVoiceRef.current(),
-      stopVoice: (submit = true) => void stopVoiceRef.current(submit),
+      startVoice: () => void startVoiceRef.current("hold"),
+      stopVoice: (submit = true) => void stopVoiceRef.current(submit, "manual"),
       expandComposer: () => {
         setExpanded(true);
         window.setTimeout(() => textareaRef.current?.focus(), 60);
@@ -441,10 +478,16 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
   // Hold Space outside text inputs to summon voice/video listening
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.code === "Escape" && captureActiveRef.current) {
-        spaceHeldRef.current = false;
-        void stopVoiceRef.current(false);
-        return;
+      if (e.code === "Escape") {
+        if (captureActiveRef.current) {
+          spaceHeldRef.current = false;
+          void stopVoiceRef.current(false, "manual");
+          return;
+        }
+        if (isTranscribingRef.current) {
+          sttAbortRef.current?.abort();
+          return;
+        }
       }
       if (e.code !== "Space") return;
       const el = e.target as HTMLElement | null;
@@ -455,18 +498,18 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
       e.preventDefault();
       if (e.repeat || spaceHeldRef.current) return;
       spaceHeldRef.current = true;
-      void startVoiceRef.current();
+      void startVoiceRef.current("hold");
     };
     const onKeyUp = (e: KeyboardEvent) => {
       if (e.code !== "Space" || !spaceHeldRef.current) return;
       spaceHeldRef.current = false;
       e.preventDefault();
-      void stopVoiceRef.current(true);
+      void stopVoiceRef.current(true, "manual");
     };
     const onBlur = () => {
       if (!spaceHeldRef.current) return;
       spaceHeldRef.current = false;
-      void stopVoiceRef.current(true);
+      void stopVoiceRef.current(true, "manual");
     };
     const onVisibilityChange = () => {
       // Stop active mic/cam immediately if user backgrounds app or locks phone
@@ -624,7 +667,9 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
             onClick={() => {
               if (listeningMode !== "none") {
                 spaceHeldRef.current = false;
-                void stopVoiceCapture(false);
+                void stopVoiceCapture(false, "manual");
+              } else if (isTranscribingRef.current) {
+                sttAbortRef.current?.abort();
               }
             }}
             className="pointer-events-auto fixed inset-0 z-40 touch-none overscroll-none bg-black/55 backdrop-blur-[6px]"
@@ -652,8 +697,8 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
                 window.setTimeout(() => textareaRef.current?.focus(), 60);
               }
             }}
-            onHoldStart={() => void startVoiceCapture()}
-            onHoldEnd={() => void stopVoiceCapture(true)}
+            onHoldStart={() => void startVoiceCapture("hold")}
+            onHoldEnd={() => void stopVoiceCapture(true, "manual")}
           />
         )}
 
@@ -693,41 +738,65 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
                 animate={enterAnimate}
                 exit={exitState}
                 transition={enterTransition}
-                className="w-full max-w-[360px] origin-bottom"
+                className="w-full max-w-[380px] origin-bottom"
               >
                 <div
-                  className="kairo-dock-bar relative flex h-[48px] w-full flex-col justify-center overflow-hidden rounded-[24px] px-4 py-0"
+                  className="kairo-dock-bar relative flex h-[48px] w-full flex-col justify-center overflow-hidden rounded-[24px] px-3.5 py-0"
                   style={{
                     transition: "background-color 180ms ease, border-color 180ms ease, box-shadow 180ms ease",
                   }}
                 >
                   <div className="flex h-full items-center justify-between gap-2">
-                    <div className="flex min-w-0 items-center gap-2.5">
-                      <span className="h-2 w-2 shrink-0 rounded-full bg-[#ff5555]" />
+                    <div className="flex min-w-0 items-center gap-2">
+                      <span
+                        className={`h-2 w-2 shrink-0 rounded-full transition-colors duration-150 ${
+                          speechPhase === "speaking" ? "bg-[#33d17a]" : "bg-[#ff5555]"
+                        }`}
+                      />
                       <LiveVoiceEqualizer audioBandsRef={audioBandsRef} />
                       <span className="truncate text-[13px] font-medium text-[#f5f6f8]">
-                        {listeningMode === "video" ? (
+                        {speechPhase === "speaking" ? (
+                          listeningMode === "video" ? "Hearing you + Cam..." : "Hearing you..."
+                        ) : speechPhase === "quiet_nudge" ? (
+                          "Speak clearly..."
+                        ) : listeningMode === "video" ? (
                           "Listening + Live Cam..."
-                        ) : (
+                        ) : captureTrigger === "hold" ? (
                           <>
                             <span className="hidden [@media(hover:hover)_and_(pointer:fine)]:inline">
                               Release Space to send
                             </span>
                             <span className="inline [@media(hover:hover)_and_(pointer:fine)]:hidden">
-                              Tap Stop to send
+                              Release to send
                             </span>
                           </>
+                        ) : (
+                          "Listening..."
                         )}
                       </span>
                     </div>
-                    <div className="flex shrink-0 items-center gap-2">
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          e.currentTarget.blur();
+                          toggleSttLang();
+                        }}
+                        aria-label={`Voice language: ${sttLang === "en" ? "English" : "Auto-detect"}. Tap to switch.`}
+                        title={sttLang === "en" ? "English STT (tap for Auto multilingual)" : "Auto multilingual STT (tap for English)"}
+                        className="font-mono-tabular relative inline-flex h-[32px] shrink-0 touch-manipulation select-none items-center gap-1 rounded-full border border-white/12 bg-[#1c1f27] px-2 text-[10.5px] font-medium uppercase tracking-[0.04em] text-[#a6aab4] transition-[background-color,color,transform] duration-100 ease-out before:absolute before:-inset-1.5 before:content-[''] active:scale-[0.94] active:text-[#f5f6f8] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#638cff] [@media(hover:hover)_and_(pointer:fine)]:hover:text-[#f5f6f8]"
+                      >
+                        <Globe size={12} />
+                        <span>{sttLang === "en" ? "EN" : "Auto"}</span>
+                      </button>
                       <button
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation();
                           e.currentTarget.blur();
                           spaceHeldRef.current = false;
-                          void stopVoiceCapture(false);
+                          void stopVoiceCapture(false, "manual");
                         }}
                         aria-label="Cancel voice recording"
                         title="Cancel"
@@ -741,7 +810,7 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
                           e.stopPropagation();
                           e.currentTarget.blur();
                           spaceHeldRef.current = false;
-                          void stopVoiceCapture(true);
+                          void stopVoiceCapture(true, "manual");
                         }}
                         aria-label="Finish speaking and send"
                         title="Finish speaking"
@@ -823,10 +892,10 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
                         onContextMenu={(e) => e.preventDefault()}
                         onClick={(e) => {
                           e.currentTarget.blur();
-                          void startVoiceCapture();
+                          void startVoiceCapture("handsfree");
                         }}
                         aria-label="Start voice input"
-                        title="Voice input (or hold Space)"
+                        title="Voice input (tap to speak, or hold Space)"
                         className="relative flex h-[36px] w-[36px] touch-manipulation select-none items-center justify-center rounded-full bg-[#0007cd] text-[#f5f6f8] transition-[background-color,transform] duration-100 ease-out before:absolute before:-inset-1 before:content-[''] active:scale-[0.94] active:bg-[#0005a3] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#638cff] [@media(hover:hover)_and_(pointer:fine)]:hover:bg-[#1422e8]"
                       >
                         <Microphone size={16} />
@@ -1008,10 +1077,10 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
                           onContextMenu={(e) => e.preventDefault()}
                           onClick={(e) => {
                             e.currentTarget.blur();
-                            void startVoiceCapture();
+                            void startVoiceCapture("handsfree");
                           }}
                           aria-label="Start voice input"
-                          title="Voice input (or hold Space)"
+                          title="Voice input (tap to speak, or hold Space)"
                           className="relative flex h-[36px] w-[36px] touch-manipulation select-none items-center justify-center rounded-full bg-[#0007cd] text-[#f5f6f8] transition-[background-color,transform] duration-100 ease-out before:absolute before:-inset-1 before:content-[''] active:scale-[0.94] active:bg-[#0005a3] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#638cff] [@media(hover:hover)_and_(pointer:fine)]:hover:bg-[#1422e8]"
                         >
                           <Microphone size={16} />
