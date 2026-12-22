@@ -1,6 +1,6 @@
 ---
 name: KAIRO-Design-System
-description: Dark-mode-only playful AI agent and Operate Control Room design system for KAIRO (SNH-AI-02). Anchored by Kairo — a living viscous-fluid WebGL orb character whose expressive eyes peek over the morphing chat bar and expand into real-time fluid waveforms when listening — set on an obsidian floor (#0f0f0f) with cool-slate brightness-step panels, deep electric blue (#0007cd) + WCAG-AA signal blue (#638cff), Geist/Inter + tabular JetBrains Mono typography, and Phosphor Icons (regular & duotone).
+description: Dark-mode-only AI agent and Operate Control Room design system for KAIRO. Anchored by Kairo, a viscous-fluid WebGL orb whose expressive eyes peek over the morphing chat bar and expand into real-time fluid waveforms when listening, set on an obsidian floor (#0f0f0f) with cool-slate brightness-step panels, deep electric blue (#0007cd) + WCAG-AA signal blue (#638cff), Geist/Inter + tabular JetBrains Mono typography, and Phosphor Icons (regular & duotone).
 
 colors:
   primary: "#0007cd"
@@ -273,13 +273,13 @@ components:
     padding: "3px 9px"
 ---
 
-# Design System: KAIRO (`SNH-AI-02`)
+# Design System: KAIRO
 
 ## Overview
 
 **Creative North Star: "The Living Fluid Instrument"**
 
-KAIRO is a **dark-mode-only playful AI agent web application** backed by a precision **Operate-mode** adaptive inference Control Room — never a marketing landing page and never an AR headset HUD. Adapted from the Composio dark developer-infrastructure reference and elevated through Impeccable craft standards, KAIRO pairs a near-black obsidian floor (`{colors.canvas}`) and a single voltage of deep electric blue (`{colors.primary}`) with a charismatic centerpiece mascot: **Kairo**, a viscous fluid WebGL orb whose blinking, pointer-tracking eyes peek playfully from behind the morphing chat bar.
+KAIRO is a **dark-mode-only AI agent web application** backed by an **Operate-mode** adaptive inference Control Room rather than a marketing landing page. It pairs a near-black obsidian floor (`{colors.canvas}`) and a single accent of deep electric blue (`{colors.primary}`) with a centerpiece mascot: **Kairo**, a viscous fluid WebGL orb whose blinking, pointer-tracking eyes peek from behind the morphing chat bar.
 
 Depth comes from subtle cool-slate brightness steps rather than drop shadows. Pure black (`{colors.canvas-deep}`) is reserved exclusively for KAIRO's high-salience telemetry wells: the **Live Execution DAG**, the **Side-by-Side Fixed Baseline Comparator**, and raw tool/trace JSON inspection. Every routing probability, confidence threshold, latency millisecond, and cost delta renders in tabular monospace, while **Phosphor Icons** (`@phosphor-icons/react` in `regular` and `duotone` weights) give every control a tactile, premium, non-generic finish.
 
@@ -324,7 +324,7 @@ The palette is strictly **Restrained Dark**: neutral obsidian and cool-tinted ch
 ### Named Rules
 **The Contrast-Split Blue Rule.** `{colors.primary}` (`#0007cd`) is used *only* as a filled surface under `{colors.on-primary}` white text; any blue border, text, icon, or focus ring sitting directly on a dark surface MUST use `{colors.primary-ink}` (`#638cff`).
 
-**The Earned Signal Rule.** Full-saturation semantic colors appear *only* on active state badges, node borders, metric deltas, and security alerts—never as decorative card backgrounds or idle chrome. Decorative violet from the Composio marketing reference is removed permanently.
+**The Earned Signal Rule.** Full-saturation semantic colors appear *only* on active state badges, node borders, metric deltas, and security alerts, never as decorative card backgrounds or idle chrome. Decorative violet gradients are prohibited.
 
 ---
 
@@ -354,7 +354,7 @@ The palette is strictly **Restrained Dark**: neutral obsidian and cool-tinted ch
 
 ## Layout
 
-KAIRO uses a **viewport-locked Operate cockpit** (`100dvh` desktop frame, zero marketing vertical sprawl) built on a **`4px` base spacing unit** (`{spacing.xxs}` 4px through `{spacing.xl}` 32px; Composio's `96px` marketing section padding is removed).
+KAIRO uses a **viewport-locked Operate cockpit** (`100dvh` desktop frame, zero marketing vertical sprawl) built on a **`4px` base spacing unit** (`{spacing.xxs}` 4px through `{spacing.xl}` 32px; oversized `96px` marketing section padding is prohibited).
 
 ### Desktop Workspace Structure (`>= 1280px`)
 - **Top Control Bar (`56px` fixed):** KAIRO wordmark + live provider health dots (`ONNX`, `Clef`, `Groq`, `OR`) left; Surface Switcher (`Agent Chat` | `Compare` | `Benchmarks`) centered; Policy Mode (`Auto` / `Eco` / `High Assurance`) + Telemetry Rail & Trace History toggles right.
@@ -451,7 +451,7 @@ Kairo's completed or SSE-buffered text replies animate into the conversation str
 - **Production Hardening (vs. raw 21st.dev snippet):** Keep `onComplete` in a ref (prevents re-triggering the animation on parent re-renders), track the latest `requestAnimationFrame` ID in a ref for leak-free cleanup, and render the full text immediately under `prefers-reduced-motion: reduce`.
 
 ### Signature Component 1: Live Execution DAG (`dag-canvas`)
-Recessed `{colors.canvas-deep}` (`#000000`) instrument well replacing Composio's static terminal mockup. Displays KAIRO's live SSE node flow horizontally (`Prompt Guard 22M` → `Stage 2a / Vision Gate` → `Clef-Omni` → `Model Tier + Tools` → `Confidence` → `Verifier / Stop`):
+Recessed `{colors.canvas-deep}` (`#000000`) instrument well displaying KAIRO's live SSE node flow horizontally (`Prompt Guard 22M` → `Stage 2a / Vision Gate` → `Clef-Omni` → `Model Tier + Tools` → `Confidence` → `Verifier / Stop`):
 - **Skipped nodes** render dashed with `{colors.semantic-skipped}` text and a crisp `0 ms — skipped` tag.
 - **Running node** pulses with `{components.dag-node-running}` (`{colors.semantic-info}`).
 - **Succeeded node** locks to `{components.dag-node-succeeded}` with exact `ms` + token/KB badge.
@@ -469,7 +469,7 @@ Four tightly stacked `{colors.surface-card}` panels in the right rail:
 Renders immediately in the conversation stream when local ONNX Prompt Guard 2 (`22M`) blocks direct or indirect injection: `{colors.semantic-error-bg}` surface, `1px solid {colors.semantic-error}`, shield-slash icon, exact source badge (`DIRECT_TEXT` / `INDIRECT_WEB_SEARCH` / etc.), `p_malicious` score, deterministic refusal message, and an explicit `0 Models Called • Stream Closed` pill.
 
 ### Signature Component 4: Side-by-Side Baseline Comparator (`compare-grid` + `compare-pane`)
-Reimagines Composio's 2-pane dark grid as a live engineering proof board: left `{components.compare-pane}` runs **KAIRO Adaptive**; right pane runs selected baseline (`FIXED_HEAVY` / `FIXED_SMALL` / `FIXED_RAG_MID`). Top delta strip highlights green `{colors.semantic-success}` savings pills (`-2,410 ms`, `-84% shadow cost`, `0 px vs 78 KB`) alongside answer/safety parity badges.
+2-pane dark engineering comparison board: left `{components.compare-pane}` runs **KAIRO Adaptive**; right pane runs the selected baseline (`FIXED_HEAVY` / `FIXED_SMALL` / `FIXED_RAG_MID`). The top delta strip highlights green `{colors.semantic-success}` savings pills (`-2,410 ms`, `-84% shadow cost`, `0 px vs 78 KB`) alongside answer and safety parity badges.
 
 ---
 
@@ -481,12 +481,12 @@ Reimagines Composio's 2-pane dark grid as a live engineering proof board: left `
 - **Do** keep Kairo's viscous orb morphing continuous across every state change (`orb ↔ chat bar ↔ peeking ↔ ducked-on-run ↔ hold-to-listen waveform`), respecting `prefers-reduced-motion`.
 - **Do** use `{colors.primary}` (`#0007cd`) exclusively on filled primary buttons and `{colors.primary-ink}` (`#638cff`) on dark-surface focus rings, links, and active edges so every interactive element clears WCAG AA.
 - **Do** render every millisecond, probability, token count, KB size, and USD figure in `JetBrains Mono` with `font-variant-numeric: tabular-nums`.
-- **Do** display skipped `0 ms` DAG nodes explicitly in `{colors.semantic-skipped}` so dynamic compute savings are immediately visible to judges.
-- **Do** provide inline skeleton loading states and teaching empty states (suggesting the 5 one-click demo presets) rather than blank panels or centered spinners.
+- **Do** display skipped `0 ms` DAG nodes explicitly in `{colors.semantic-skipped}` so dynamic compute savings are immediately visible in live traces.
+- **Do** provide inline skeleton loading states and teaching empty states (suggesting the one-click demo presets) rather than blank panels or centered spinners.
 
 ### Don't
-- **Don't** import Composio's marketing artifacts (72px heroes, testimonial cards, SaaS pricing tables, 5-column footers, or 96px section gaps) into the Control Room.
+- **Don't** add marketing page artifacts (72px heroes, testimonial cards, SaaS pricing tables, 5-column footers, or 96px section gaps) into the Control Room.
 - **Don't** place raw `#0007cd` text, icons, or thin borders directly on `#0f0f0f` or `#181a1f` surfaces (fails WCAG contrast).
 - **Don't** use full pills (`9999px`) on primary or secondary buttons—keep buttons crisp at `{rounded.md}` (`8px`) and reserve pills strictly for status badges.
 - **Don't** add drop shadows to resting cards, decorative violet gradients, or gratuitous page-load animations.
-- **Don't** build an AR headset HUD overlay or let Kairo's peeking eyes collide with the sliding image attachment tray or remain visible while a chat query is actively executing.
+- **Don't** let Kairo's peeking eyes collide with the sliding image attachment tray or remain visible while a chat query is actively executing.

@@ -93,15 +93,15 @@ def test_rag_api_endpoints(tmp_path: Path) -> None:
     r_add = client.post(
         "/api/v1/rag/documents",
         json={
-            "title": "KAIRO Hackathon Demo Schedule",
-            "text": "Finalist demos start at 2:30 PM in Auditorium B with a strict 5-minute live Q&A.",
-            "source": "event_guide",
+            "title": "KAIRO Release Review Schedule",
+            "text": "Release readiness reviews start at 2:30 PM in Room B with a 5-minute live Q&A.",
+            "source": "ops_guide",
         },
     )
     assert r_add.status_code == 200
     doc_id = r_add.json()["doc_id"]
 
-    r_search = client.post("/api/v1/rag/search", json={"query": "When do hackathon finalist demos start?", "top_k": 2})
+    r_search = client.post("/api/v1/rag/search", json={"query": "When do release readiness reviews start?", "top_k": 2})
     assert r_search.status_code == 200
     chunks = r_search.json()["chunks"]
     assert len(chunks) >= 1

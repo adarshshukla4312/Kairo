@@ -1,7 +1,7 @@
 [project]
 name = "kairo-backend"
 version = "0.4.0"
-description = "KAIRO (SNH-AI-02) Sub-2-Second Adaptive Multimodal Inference Engine"
+description = "KAIRO Sub-2-Second Adaptive Multimodal Inference Engine"
 requires-python = ">=3.11,<3.13"
 
 [tool.pytest.ini_options]

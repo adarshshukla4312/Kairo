@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: kairo-snh-ai-02
+    name: kairo
     runtime: docker
     plan: free
     dockerfilePath: ./Dockerfile

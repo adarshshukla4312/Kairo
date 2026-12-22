@@ -77,12 +77,13 @@ LOCAL_KB: list[dict[str, Any]] = [
         "text": "Normal adult body temperature is ~98.6°F (37.0°C). Clinical fever in adults is >= 100.4°F (38.0°C).",
     },
     {
-        "id": "kb_spectov_defxv",
-        "title": "SpectoV DefXV Smart Glasses Care & Warranty",
-        "tags": ["spectov", "defxv", "glasses", "smart glasses", "cleaning", "warranty", "ar"],
+        "id": "kb_db_backup_policy",
+        "title": "PostgreSQL Backup, RPO/RTO & Restore Policy",
+        "tags": ["postgres", "postgresql", "backup", "rpo", "rto", "snapshot", "restore", "wal", "retention"],
         "text": (
-            "SpectoV DefXV Assistive Smart Glasses: clean waveguide lenses only with a dry microfiber cloth (never alcohol, "
-            "acetone, or abrasive wipes). Standard hardware warranty covers 12 months from activation; battery rated 6 hours continuous captioning."
+            "Database Backup & Disaster Recovery Policy (Rev 2.4): Primary PostgreSQL clusters enforce a 15-minute RPO "
+            "via continuous WAL archiving and a 45-minute RTO for regional failover. Encrypted daily snapshots are "
+            "retained for 35 days, and automated restore drills run on the first Tuesday of every quarter at 06:00 UTC."
         ),
     },
     {
@@ -97,9 +98,9 @@ LOCAL_KB: list[dict[str, Any]] = [
     {
         "id": "kb_kairo_arch",
         "title": "KAIRO-SPEC v4 System Overview",
-        "tags": ["kairo", "kairo-spec", "clef", "routing", "onnx", "architecture", "snh"],
+        "tags": ["kairo", "kairo-spec", "clef", "routing", "onnx", "architecture"],
         "text": (
-            "KAIRO (SNH-AI-02) is a sub-2-second adaptive multimodal inference engine combining local INT8 ONNX embedding gates "
+            "KAIRO is a sub-2-second adaptive multimodal inference engine combining local INT8 ONNX embedding gates "
             "(~20 ms), Prompt Guard 2 22M air-gap defense, Cloudflare Clef-Omni 7-signal routing, 3D VoI SLA budgeting, and "
             "zero-sycophancy parallel cross-family verification."
         ),

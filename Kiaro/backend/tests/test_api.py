@@ -167,10 +167,10 @@ def test_audio_transcribe_endpoint_adaptive_and_validation(tmp_path: Path) -> No
         turbo_resp={
             "language": "en",
             "duration": 0.8,
-            "text": "How should I clean SpectoV DefXV smart glasses?",
+            "text": "What is our SEV-1 incident acknowledgment SLA?",
             "segments": [
                 {
-                    "text": "How should I clean SpectoV DefXV smart glasses?",
+                    "text": "What is our SEV-1 incident acknowledgment SLA?",
                     "avg_logprob": -0.16,
                     "no_speech_prob": 0.02,
                     "compression_ratio": 1.05,
@@ -211,14 +211,14 @@ def test_audio_transcribe_endpoint_adaptive_and_validation(tmp_path: Path) -> No
     r_ok = client.post(
         "/api/v1/audio/transcribe",
         files={"file": ("clip.webm", speech_wav, "audio/webm")},
-        data={"language": "auto", "hint": "smart glasses"},
+        data={"language": "auto", "hint": "SRE incident policy"},
     )
     assert r_ok.status_code == 200
     body = r_ok.json()
-    assert body["text"] == "How should I clean SpectoV DefXV smart glasses?"
+    assert body["text"] == "What is our SEV-1 incident acknowledgment SLA?"
     assert body["stt"]["engine"] == "groq_whisper_turbo"
     assert hub.calls[0]["filename"] == "clip.wav"
     assert hub.calls[0]["content_type"] == "audio/wav"
     assert hub.calls[0]["language"] is None
-    assert "smart glasses" in (hub.calls[0]["prompt"] or "")
+    assert "SRE incident policy" in (hub.calls[0]["prompt"] or "")
     _ = wave  # keep explicit verification import tidy

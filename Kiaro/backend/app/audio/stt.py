@@ -27,7 +27,7 @@ _CORE_VOCAB_TERMS = (
     "Tylenol",
     "Warfarin",
     "NyQuil",
-    "SpectoV DefXV",
+    "PostgreSQL",
     "Taj Mahal",
     "Python",
     "FDA",

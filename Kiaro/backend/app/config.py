@@ -1,4 +1,4 @@
-"""Typed environment configuration for KAIRO (`SNH-AI-02`)."""
+"""Typed environment configuration for KAIRO."""
 from __future__ import annotations
 
 import os

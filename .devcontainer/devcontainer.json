@@ -1,5 +1,5 @@
 {
-  "name": "KAIRO (SNH-AI-02) · Self-Optimizing AR Inference",
+  "name": "KAIRO · Adaptive Multimodal Inference Engine",
   "image": "mcr.microsoft.com/devcontainers/universal:2",
   "forwardPorts": [5173, 8000],
   "portsAttributes": {

@@ -1,4 +1,4 @@
-# KAIRO (`SNH-AI-02`) Domain Glossary
+# KAIRO Domain Glossary
 
 Use these exact terms across code, tests, telemetry, and UI.
 

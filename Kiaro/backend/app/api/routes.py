@@ -1,4 +1,4 @@
-"""REST and SSE endpoints for KAIRO (`SNH-AI-02`)."""
+"""REST and SSE endpoints for KAIRO."""
 from __future__ import annotations
 
 import asyncio

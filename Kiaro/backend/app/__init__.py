@@ -1,1 +1,1 @@
-"""KAIRO (SNH-AI-02) backend package."""
+"""KAIRO backend package."""

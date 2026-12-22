@@ -77,7 +77,7 @@ export const TEST_QUERY_PRESETS: PromptSuggestionItem[] = [
     tier: "Local RAG",
     label: "Local RAG · Hybrid BM25 + ONNX",
     pipeline: "Local Hybrid RAG + Small model → Output",
-    query: "How should I clean SpectoV DefXV smart glasses and what is the warranty?",
+    query: "Under our internal SRE incident policy, when does canary auto-rollback trigger and what is the SEV-1 acknowledgment SLA?",
   },
   {
     tier: "Security",

@@ -37,8 +37,8 @@ def test_local_kb_and_speculative_prefetch() -> None:
     hits_ada = search_local_kb("What is the campus ADA CART captioning request deadline?")
     assert any(h["id"] == "kb_campus_ada" for h in hits_ada)
 
-    hits_defxv = search_local_kb("How should I clean SpectoV DefXV smart glasses?")
-    assert any(h["id"] == "kb_spectov_defxv" for h in hits_defxv)
+    hits_backup = search_local_kb("What are the PostgreSQL backup RPO and RTO targets?")
+    assert any(h["id"] == "kb_db_backup_policy" for h in hits_backup)
 
     pre = speculative_local_prefetch("Compute (347 * 289) - (142 * 96) and convert 70 kg to lb")
     assert pre["calc_hits"][0]["value"] == 86651.0

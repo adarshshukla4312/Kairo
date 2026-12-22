@@ -31,8 +31,9 @@ _VISUAL_DEICTIC_RE = re.compile(
     re.IGNORECASE,
 )
 _KB_PERSONAL_RE = re.compile(
-    r"\b(kairo|spectov|defxv|snh|campus|university|policy|policies|ada|cart|deadline|"
+    r"\b(kairo|campus|university|policy|policies|ada|cart|deadline|"
     r"warranty|manual|protocol|knowledge\s+base|kb|my|mine|our|ours|we|i'm|i\s+am|i\s+have|"
+    r"backup|rpo|rto|snapshot|snapshots|restore|wal|postgres|postgresql|"
     r"log|logs|incident|inc-\d+|outage|502|401|oom|oomkilled|webhook|stripe|slo|sla|sev-?[12]|"
     r"runbook|postmortem|checkout-api|edge-eu-west|onnxruntime-worker|billing-cron|dlq|dead-letter|hotfix|canary|rollback)\b",
     re.IGNORECASE,

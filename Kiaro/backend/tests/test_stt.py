@@ -203,9 +203,9 @@ def test_condition_wav_resamples_trims_normalizes_and_gates_silence() -> None:
 
 
 def test_whisper_hallucination_filtering_and_prompt_echo_rejection() -> None:
-    prompt = build_stt_prompt(kb_titles=["SpectoV DefXV Smart Glasses Care", "Campus ADA CART Policy"])
+    prompt = build_stt_prompt(kb_titles=["PostgreSQL Backup & RPO Policy", "Campus ADA CART Policy"])
     assert "KAIRO" in prompt
-    assert "SpectoV DefXV" in prompt
+    assert "PostgreSQL Backup" in prompt
 
     # 1. Mixed valid + silent phantom segment + looping segment
     body = {

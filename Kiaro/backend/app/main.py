@@ -1,4 +1,4 @@
-"""FastAPI application factory for KAIRO (`SNH-AI-02`)."""
+"""FastAPI application factory for KAIRO."""
 from __future__ import annotations
 
 import os
@@ -115,7 +115,7 @@ def create_app(
             local_pg.score_text("hello")
         yield
 
-    app = FastAPI(title="KAIRO (SNH-AI-02) Engine", version="4.0.0", lifespan=lifespan)
+    app = FastAPI(title="KAIRO Adaptive Inference Engine", version="4.0.0", lifespan=lifespan)
     cors_origins = [
         "http://127.0.0.1:3000",
         "http://localhost:3000",

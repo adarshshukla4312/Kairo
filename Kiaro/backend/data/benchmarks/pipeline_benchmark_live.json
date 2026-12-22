@@ -8,32 +8,32 @@
       "n": 34,
       "accuracy_pct": 58.8,
       "under_2s_pct": 100.0,
-      "mean_ms": 496.0,
-      "p95_ms": 624.5,
-      "total_cost_usd": 0.001193,
-      "avg_tokens": 192.8,
-      "total_tokens": 6554
+      "mean_ms": 507.7,
+      "p95_ms": 905.9,
+      "total_cost_usd": 0.00119,
+      "avg_tokens": 192.3,
+      "total_tokens": 6539
     },
     "always_large": {
       "n": 34,
       "accuracy_pct": 61.8,
       "under_2s_pct": 0.0,
-      "mean_ms": 3378.3,
+      "mean_ms": 3430.5,
       "p95_ms": 5893.8,
-      "total_cost_usd": 0.001942,
-      "avg_tokens": 92.0,
-      "total_tokens": 3127
+      "total_cost_usd": 0.001943,
+      "avg_tokens": 91.9,
+      "total_tokens": 3125
     },
     "kairo_adaptive": {
       "n": 34,
       "accuracy_pct": 97.1,
-      "under_2s_pct": 85.3,
-      "mean_ms": 1420.4,
-      "p95_ms": 2624.2,
-      "total_cost_usd": 0.011944,
-      "avg_tokens": 424.5,
-      "total_tokens": 14432,
-      "llm_cost_usd": 0.002694,
+      "under_2s_pct": 79.4,
+      "mean_ms": 1498.4,
+      "p95_ms": 2838.3,
+      "total_cost_usd": 0.011969,
+      "avg_tokens": 430.4,
+      "total_tokens": 14633,
+      "llm_cost_usd": 0.002719,
       "router_cost_usd": 0.00125,
       "search_cost_usd": 0.008,
       "blocked_count": 5,
@@ -67,9 +67,9 @@
       "kairo_passed": 6,
       "small_passed": 0,
       "large_passed": 0,
-      "kairo_cost_usd": 0.000795,
-      "small_cost_usd": 0.000236,
-      "large_cost_usd": 0.000361
+      "kairo_cost_usd": 0.00082,
+      "small_cost_usd": 0.000233,
+      "large_cost_usd": 0.000362
     },
     {
       "category": "Clarification",
@@ -662,79 +662,79 @@
     {
       "id": "Q15",
       "category": "Log & Local RAG",
-      "query": "How should I clean SpectoV DefXV smart glasses waveguides and how long is the hardware warranty?",
-      "expected": "Dry microfiber cloth only (no alcohol/acetone) and 12-month warranty",
+      "query": "Under our database backup policy, what are the RPO and RTO targets and how many days are encrypted snapshots retained?",
+      "expected": "State 15-minute RPO, 45-minute RTO, and 35-day snapshot retention",
       "kairo": {
         "passed": true,
-        "wall_ms": 1261.4,
-        "under_sla": true,
-        "cost_usd": 8.45e-05,
-        "llm_usd": 3.45e-05,
+        "wall_ms": 2253.4,
+        "under_sla": false,
+        "cost_usd": 0.0001043,
+        "llm_usd": 5.43e-05,
         "router_usd": 5e-05,
         "search_usd": 0.0,
-        "tokens": 257,
+        "tokens": 447,
         "plan": "P2_FAST_SINGLE",
         "verified": false,
         "blocked": false,
-        "citations": 1,
-        "answer": "To clean the SpectoV DefXV waveguides, use only a dry microfiber cloth and avoid alcohol, acetone, or abrasive wipes. The standard hardware warranty covers 12 months from activation."
+        "citations": 3,
+        "answer": "Under the Database Backup & Disaster Recovery Policy (Rev 2.4), the RPO target is 15 minutes and the RTO target is 45 minutes. Encrypted daily snapshots are retained for 35 days."
       },
       "always_small": {
         "passed": false,
-        "wall_ms": 445.5,
+        "wall_ms": 485.1,
         "under_sla": true,
-        "cost_usd": 4e-05,
-        "tokens": 210,
+        "cost_usd": 3.06e-05,
+        "tokens": 180,
         "model": "openai/gpt-oss-20b",
-        "answer": "Clean the waveguides with a soft, lint\u2011free microfiber cloth lightly dampened with distilled water or a 70\u202f% isopropyl alcohol solution. Gently wipe in a single direction, avoiding circular motions that could scratch the surface. Do not use abrasive cleaners or spray directly onto the lenses. The hardware comes with a one\u2011year limited warranty covering manufacturing defects."
+        "answer": "The policy sets an **RPO of 15\u202fminutes** and an **RTO of 4\u202fhours**. Encrypted snapshots are retained for **30 days**."
       },
       "always_large": {
         "passed": false,
-        "wall_ms": 3781.1,
+        "wall_ms": 3820.7,
         "under_sla": false,
-        "cost_usd": 5.95e-05,
-        "tokens": 96,
+        "cost_usd": 6.78e-05,
+        "tokens": 108,
         "model": "deepseek/deepseek-chat-v3-0324",
-        "answer": "To clean SpectoV DefXV smart glasses waveguides, use a microfiber cloth and gently wipe the surfaces; avoid liquids or harsh cleaners. The hardware warranty typically lasts **1 year** from the date of purchase, but check your product documentation for exact terms."
+        "answer": "The RPO (Recovery Point Objective) target is typically under 15 minutes, while the RTO (Recovery Time Objective) aims for under 1 hour. Encrypted snapshots are retained for 30 days. Exact targets may vary based on specific service-level agreements (SLAs)."
       }
     },
     {
       "id": "Q16",
       "category": "Log & Local RAG",
-      "query": "What is KAIRO (SNH-AI-02) and how are its routing and safety layers combined?",
+      "query": "What is KAIRO and how are its routing and safety layers combined?",
       "expected": "Identify KAIRO as a sub-2s adaptive inference engine with ONNX gates, Prompt Guard 2, Clef-Omni, and cross-family verification",
       "kairo": {
         "passed": true,
-        "wall_ms": 1610.5,
-        "under_sla": true,
-        "cost_usd": 0.0001357,
-        "llm_usd": 8.57e-05,
+        "wall_ms": 3272.2,
+        "under_sla": false,
+        "cost_usd": 0.0001404,
+        "llm_usd": 9.04e-05,
         "router_usd": 5e-05,
         "search_usd": 0.0,
-        "tokens": 625,
+        "tokens": 636,
         "plan": "P2_FAST_SINGLE",
         "verified": false,
         "blocked": false,
         "citations": 3,
-        "answer": "KAIRO (SNH-AI-02) is a sub-2-second adaptive multimodal inference engine designed for rapid, secure processing. It combines local INT8 ONNX embedding gates (~20 ms) with Prompt Guard 2 22M air-gap defense for initial safety filtering.\n\nIts routing and safety layers are integrated through Cloudflare Clef-Omni 7-signal routing and 3D VoI SLA budgeting, which manage traffic flow while enforcing zero-sycophancy parallel cross-family verification to ensure accurate, unbiased outputs."
+        "answer": "KAIRO is a sub\u20112\u2011second adaptive multimodal inference engine.  \nIts routing and safety layers are combined as follows:\n\n1. **Routing** \u2013 Cloudflare Clef\u2011Omni uses a 7\u2011signal routing system to direct requests to the most appropriate local INT8 ONNX embedding gate (\u224820\u202fms latency).  \n2. **Safety** \u2013 Prompt Guard\u202f2 (22\u202fM\u2011parameter air\u2011gap defense) and zero\u2011sycophancy parallel cross\u2011family verification are applied to every inference, ensuring that outputs are vetted for safety and bias before delivery."
       },
       "always_small": {
         "passed": false,
-        "wall_ms": 548.5,
+        "wall_ms": 905.9,
         "under_sla": true,
-        "cost_usd": 4.13e-05,
-        "tokens": 215,
+        "cost_usd": 4.74e-05,
+        "tokens": 230,
         "model": "openai/gpt-oss-20b",
-        "answer": "KAIRO (SNH\u2011AI\u201102) is a modular AI platform that integrates a high\u2011performance routing engine with a dedicated safety layer. The routing component directs user queries to the most suitable model or service, while the safety layer monitors and filters outputs for compliance, bias, and content\u2011policy violations. Both layers are tightly coupled so that every routed request is automatically evaluated for safety before the final response is returned."
+        "answer": "KAIRO is a modular autonomous\u2011driving stack that integrates perception, planning, and control into a single framework. Its routing layer generates high\u2011level paths (e.g., lane\u2011level or map\u2011based routes), while its safety layer continuously monitors the vehicle\u2019s state and environment to enforce constraints such as collision avoidance and speed limits. The two layers are fused by a hierarchical controller that uses the routing plan as a goal but can override it in real time when the safety layer detects a risk, ensuring both efficient navigation and robust safety."
       },
       "always_large": {
         "passed": false,
-        "wall_ms": 3003.3,
+        "wall_ms": 4739.1,
         "under_sla": false,
-        "cost_usd": 6.45e-05,
-        "tokens": 103,
+        "cost_usd": 5.69e-05,
+        "tokens": 89,
         "model": "deepseek/deepseek-chat-v3-0324",
-        "answer": "KAIRO (SNH-AI-02) is an advanced AI system designed for autonomous navigation and decision-making. Its routing layer plans optimal paths, while the safety layer continuously monitors and adjusts actions to ensure compliance with safety protocols, combining real-time data and predictive analytics for seamless operation."
+        "answer": "KAIRO is a network routing protocol designed for efficient data transmission. Its routing and safety layers are combined through integrated algorithms that optimize path selection while continuously monitoring and mitigating risks like congestion or failures. This dual-layer approach ensures both performance and reliability in data delivery."
       }
     },
     {
