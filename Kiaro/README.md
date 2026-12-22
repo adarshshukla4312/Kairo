@@ -1,4 +1,4 @@
-# KAIRO: Sub-2-second adaptive voice and multimodal inference engine
+# KAIRO: Sub-2-second adaptive voice and multimodal AI orchestrator
 
 KAIRO (`KAIRO-SPEC v4`) matches compute, tools, and verification to every query inside a two-second SLA across voice, camera, and text turns. It pairs browser and server speech DSP plus 3-tier adaptive Whisper STT with local INT8 ONNX embedding gates, a local Prompt Guard 2 (`22M`) injection filter, single-trip Cloudflare Clef-Omni 7-signal routing, 3D Value-of-Information (VoI) deadline budgeting, parallel cross-family verification, and a 5-fold cross-validated logistic confidence calibrator.
 

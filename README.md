@@ -2,12 +2,12 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="Kiaro/frontend/public/brand/kairo-lockup-dark.svg">
-  <img alt="KAIRO: Adaptive Inference Engine" src="Kiaro/frontend/public/brand/kairo-lockup-light.svg" width="380">
+  <img alt="KAIRO: Adaptive AI Orchestrator" src="Kiaro/frontend/public/brand/kairo-lockup-light.svg" width="380">
 </picture>
 
 <br>
 
-**Sub-2-second adaptive voice and multimodal AI inference engine that matches compute, tools, and verification to every query.**
+**Sub-2-second adaptive voice and multimodal AI orchestrator that matches models, tools, and verification to every query.**
 
 <br>
 
@@ -54,7 +54,7 @@
 
 ## What is KAIRO?
 
-KAIRO is an adaptive voice and multimodal inference engine built around a two-second latency SLA across voice, camera, and text turns. In live voice assistants, four-second model replies break the pace of conversation, and raw microphone audio triggers Whisper hallucinations or wasted vision calls. In a fixed pipeline, a small model misses reasoning traps and safety hazards, while a large model blows past conversational latency on simple questions.
+KAIRO is an adaptive voice and multimodal AI orchestrator built around a two-second latency SLA across voice, camera, and text turns. In live voice assistants, four-second model replies break the pace of conversation, and raw microphone audio triggers Whisper hallucinations or wasted vision calls. In a fixed pipeline, a small model misses reasoning traps and safety hazards, while a large model blows past conversational latency on simple questions.
 
 On each request, KAIRO cleans spoken audio through browser and server DSP plus a three-tier adaptive STT pipeline, then runs local INT8 ONNX screening (~20 ms on CPU) to estimate risk, ambiguity, tool needs, and remaining SLA budget before picking the smallest path that can answer safely. Simple factual questions skip cloud routing altogether. Time-sensitive prompts start web search in parallel with routing, garbled speech stops at zero LLM tokens, and high-risk queries run two independent model families concurrently. The bundled React Control Room lets you talk (hands-free or hold `Space`), arm the camera, or type while watching live Server-Sent Events traces and comparing adaptive runs against fixed baselines.
 

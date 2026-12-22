@@ -115,7 +115,7 @@ def create_app(
             local_pg.score_text("hello")
         yield
 
-    app = FastAPI(title="KAIRO Adaptive Inference Engine", version="4.0.0", lifespan=lifespan)
+    app = FastAPI(title="KAIRO Adaptive AI Orchestrator", version="4.0.0", lifespan=lifespan)
     cors_origins = [
         "http://127.0.0.1:3000",
         "http://localhost:3000",

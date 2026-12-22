@@ -1,1 +1,1 @@
-"""KAIRO-SPEC v4 adaptive inference engine."""
+"""KAIRO-SPEC v4 adaptive inference orchestrator."""

@@ -1,5 +1,5 @@
 {
-  "name": "KAIRO · Adaptive Multimodal Inference Engine",
+  "name": "KAIRO · Adaptive Multimodal AI Orchestrator",
   "image": "mcr.microsoft.com/devcontainers/universal:2",
   "forwardPorts": [5173, 8000],
   "portsAttributes": {

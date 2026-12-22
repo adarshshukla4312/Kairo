@@ -8,7 +8,7 @@ DEVCONTAINER_DIR="$ROOT_DIR/.devcontainer"
 pkill -f "uvicorn app.main:app" >/dev/null 2>&1 || true
 pkill -f "codespace-proxy.mjs" >/dev/null 2>&1 || true
 
-echo "[kairo-start] Starting FastAPI inference engine on 127.0.0.1:8000..."
+echo "[kairo-start] Starting FastAPI orchestrator on 127.0.0.1:8000..."
 cd "$BACKEND_DIR"
 setsid nohup "$BACKEND_DIR/.venv/bin/uvicorn" app.main:app --host 127.0.0.1 --port 8000 \
   </dev/null >/tmp/kairo-api.log 2>&1 &

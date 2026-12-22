@@ -268,7 +268,7 @@ PRODUCTION_BENCHMARKS: tuple[BenchmarkSpec, ...] = (
         id="Q16",
         category="Log & Local RAG",
         query="What is KAIRO and how are its routing and safety layers combined?",
-        expected="Identify KAIRO as a sub-2s adaptive inference engine with ONNX gates, Prompt Guard 2, Clef-Omni, and cross-family verification",
+        expected="Identify KAIRO as a sub-2s adaptive AI orchestrator with ONNX gates, Prompt Guard 2, Clef-Omni, and cross-family verification",
         require_any=((r"inference\s+engine|adaptive",), (r"onnx|prompt\s+guard|clef",)),
     ),
 

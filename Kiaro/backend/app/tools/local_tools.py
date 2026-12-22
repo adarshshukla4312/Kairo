@@ -100,7 +100,7 @@ LOCAL_KB: list[dict[str, Any]] = [
         "title": "KAIRO-SPEC v4 System Overview",
         "tags": ["kairo", "kairo-spec", "clef", "routing", "onnx", "architecture"],
         "text": (
-            "KAIRO is a sub-2-second adaptive multimodal inference engine combining local INT8 ONNX embedding gates "
+            "KAIRO is a sub-2-second adaptive multimodal AI orchestrator combining local INT8 ONNX embedding gates "
             "(~20 ms), Prompt Guard 2 22M air-gap defense, Cloudflare Clef-Omni 7-signal routing, 3D VoI SLA budgeting, and "
             "zero-sycophancy parallel cross-family verification."
         ),
