@@ -35,6 +35,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PATH="/opt/venv/bin:$PATH" \
     STATIC_DIR="/app/static" \
     PORT=10000 \
+    KAIRO_ENV=production \
+    KAIRO_LOG_FORMAT=json \
+    KAIRO_LOG_LEVEL=INFO \
+    KAIRO_LOG_TO_FILE=false \
     KAIRO_LOW_MEM_ORT=1 \
     MALLOC_ARENA_MAX=2 \
     OMP_NUM_THREADS=1 \
@@ -71,4 +75,4 @@ STOPSIGNAL SIGTERM
 HEALTHCHECK --interval=30s --timeout=5s --start-period=25s --retries=3 \
   CMD ["python", "-c", "import os, urllib.request; urllib.request.urlopen(f'http://127.0.0.1:{os.environ.get(\"PORT\", 10000)}/healthz', timeout=3)"]
 
-CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-10000} --proxy-headers"]
+CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-10000} --proxy-headers --no-access-log"]

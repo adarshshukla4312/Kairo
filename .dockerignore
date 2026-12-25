@@ -5,6 +5,8 @@
 .env.*
 release_build
 docs
+archives
+scripts
 
 **/.venv
 **/venv
@@ -15,6 +17,7 @@ docs
 **/node_modules
 **/dist
 **/.vite
+**/trace_data
 **/trace_data/*.db
 **/*.sqlite
 **/*.sqlite3

@@ -31,6 +31,7 @@ kb_data/
 **/kb_data/
 trace_data/
 **/trace_data/
+archives/
 *.onnx
 *.db
 *.sqlite

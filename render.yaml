@@ -8,6 +8,48 @@ services:
     envVars:
       - key: PORT
         value: "10000"
+      - key: KAIRO_ENV
+        value: "production"
+      - key: KAIRO_LOG_FORMAT
+        value: "json"
+      - key: KAIRO_LOG_LEVEL
+        value: "INFO"
+      - key: KAIRO_LOG_TO_FILE
+        value: "false"
+      - key: KAIRO_LOG_REDACT_CONTENT
+        value: "false"
+      - key: KAIRO_RUN_TAG
+        value: "render-prod"
+      - key: KAIRO_TELEMETRY_BACKEND
+        value: "auto"
+      - key: KAIRO_D1_SYNC_WRITE
+        value: "false"
+      - key: CLOUDFLARE_D1_DATABASE_ID
+        sync: false
+      - key: CLOUDFLARE_D1_API_TOKEN
+        sync: false
+      - key: KAIRO_MEDIA_BACKEND
+        value: "auto"
+      - key: CLOUDFLARE_R2_BUCKET
+        value: "kairo-media"
+      - key: CLOUDFLARE_R2_ACCESS_KEY_ID
+        sync: false
+      - key: CLOUDFLARE_R2_SECRET_ACCESS_KEY
+        sync: false
+      - key: CLOUDFLARE_R2_PUBLIC_URL
+        sync: false
+      - key: KAIRO_R2_PREFIX
+        value: "media"
+      - key: KAIRO_R2_AUDIO_PREFIX
+        value: "audio"
+      - key: KAIRO_R2_SYNC_WRITE
+        value: "false"
+      - key: KAIRO_R2_DEFER_LIVE_FRAMES
+        value: "true"
+      - key: KAIRO_SAVE_AUDIO
+        value: "true"
+      - key: KAIRO_MEDIA_RAM_CACHE_MB
+        value: "16"
       - key: KAIRO_LOW_MEM_ORT
         value: "1"
       - key: OMP_NUM_THREADS
