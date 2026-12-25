@@ -12,6 +12,7 @@
  *   are never cut off on release.
  */
 import type { MutableRefObject } from "react";
+import { logClientEvent } from "./logger";
 
 export const TARGET_STT_SAMPLE_RATE = 16_000;
 export const MAX_CAPTURE_MS = 45_000;
@@ -556,8 +557,16 @@ export class VoiceCaptureController {
             this.workletNode = node;
             this.silentGain = zeroGain;
             this.usePcm = true;
-          } catch {
+            logClientEvent("info", "voice.capture", "start", {
+              mode: options.triggerMode,
+              capture_kind: "pcm_wav",
+              sample_rate: this.ctx?.sampleRate || 48_000,
+            });
+          } catch (err) {
             this.usePcm = false;
+            logClientEvent("warn", "voice.capture", "worklet_fallback_mediarecorder", {
+              error: err instanceof Error ? err.message : String(err),
+            });
           }
         }
       }
@@ -783,12 +792,18 @@ export class VoiceCaptureController {
     this.stopping = false;
 
     if (!params.submit) {
+      logClientEvent("info", "voice.capture", "cancelled", { elapsed_s: Math.round(elapsedS * 100) / 100 });
       return null;
     }
 
     if (usedPcm && pcmChunks.length > 0) {
       const processed = processPcmChunksToWav(pcmChunks, sampleRate);
       if (!processed.hadSpeech || processed.wavBytes.byteLength <= 44) {
+        logClientEvent("info", "voice.capture", "stop_silent", {
+          capture_kind: "pcm_wav",
+          duration_s: processed.durationS || elapsedS,
+          peak_rms: Math.round(Math.max(observedPeak, processed.peakRms) * 10000) / 10000,
+        });
         return {
           blob: new Blob([], { type: "audio/wav" }),
           mime: "audio/wav",
@@ -801,6 +816,14 @@ export class VoiceCaptureController {
       }
       const wavBuffer = new ArrayBuffer(processed.wavBytes.byteLength);
       new Uint8Array(wavBuffer).set(processed.wavBytes);
+      logClientEvent("info", "voice.capture", "stop", {
+        capture_kind: "pcm_wav",
+        sample_rate: sampleRate,
+        duration_s: processed.durationS,
+        bytes: processed.wavBytes.byteLength,
+        speech_ratio: processed.speechRatio,
+        peak_rms: Math.round(Math.max(observedPeak, processed.peakRms) * 10000) / 10000,
+      });
       return {
         blob: new Blob([wavBuffer], { type: "audio/wav" }),
         mime: "audio/wav",
@@ -815,6 +838,14 @@ export class VoiceCaptureController {
     const fallbackBlob = new Blob(mediaChunks, { type: mediaMime || "audio/webm" });
     const hadFallbackSpeech =
       fallbackBlob.size >= 450 && (observedPeak >= 0.004 || observedSpeechMs >= 100 || elapsedS >= 0.35);
+    logClientEvent("info", "voice.capture", "stop", {
+      capture_kind: "media_recorder",
+      mime: mediaMime || "audio/webm",
+      duration_s: Math.round(elapsedS * 100) / 100,
+      bytes: fallbackBlob.size,
+      had_speech: hadFallbackSpeech,
+      peak_rms: Math.round(observedPeak * 10000) / 10000,
+    });
     return {
       blob: fallbackBlob,
       mime: mediaMime || "audio/webm",

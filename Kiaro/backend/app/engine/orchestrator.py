@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import json
+import logging
 import time
 import uuid
 from datetime import datetime, timezone
@@ -20,6 +21,7 @@ from app.contracts import (
     InferRequest,
     InjectionSource,
     InputMode,
+    MediaAssetRef,
     PolicyMode,
     SecurityVerdict,
     TelemetryTrace,
@@ -31,6 +33,20 @@ from app.media.compress import compress_image_for_vlm
 from app.media.store import MediaStore
 from app.providers.hub import safe_parse_json
 from app.routing.deterministic import check_mode3_vision_gate
+from app.telemetry.logging import (
+    ctx_request_id,
+    ctx_run_tag,
+    ctx_session_id,
+    log_event,
+    preview_text,
+)
+from app.telemetry.tracing import (
+    RunSpanRecorder,
+    bind_request_context,
+    new_request_id,
+    submit_traced,
+    trace_span,
+)
 from app.tools.local_tools import search_local_kb, speculative_local_prefetch
 
 EventSink = Callable[[str, dict[str, Any]], None]
@@ -134,7 +150,7 @@ class KairoOrchestrator:
         hub: ProviderSeam,
         guard: GuardSeam,
         gates: GateSeam,
-        media_store: MediaStore | None = None,
+        media_store: Any | None = None,
         rag_store: Any | None = None,
         settings: Settings | None = None,
     ) -> None:
@@ -154,7 +170,8 @@ class KairoOrchestrator:
         role: str = "primary",
     ) -> tuple[str, CallTelemetry, bool, list[CallTelemetry]]:
         pool = concurrent.futures.ThreadPoolExecutor(max_workers=2)
-        f_prim = pool.submit(
+        f_prim = submit_traced(
+            pool,
             self._hub.call_groq_chat,
             primary_spec[0],
             messages,
@@ -169,7 +186,17 @@ class KairoOrchestrator:
             pool.shutdown(wait=False)
             return ans, tel, False, [tel]
 
-        f_hedge = pool.submit(
+        log_event(
+            "orchestrator",
+            "tail_hedge_triggered",
+            level=logging.WARNING,
+            role=role,
+            primary_model=primary_spec[0],
+            hedge_model=hedge_spec[0],
+            hedge_after_ms=round(hedge_after_ms, 1),
+        )
+        f_hedge = submit_traced(
+            pool,
             self._hub.call_groq_chat,
             hedge_spec[0],
             messages,
@@ -188,8 +215,35 @@ class KairoOrchestrator:
         t0 = time.perf_counter()
         trace_id = f"tr_{uuid.uuid4().hex[:12]}"
         created_at = datetime.now(timezone.utc).isoformat()
+        recorder = RunSpanRecorder(
+            trace_id=trace_id,
+            request_id=ctx_request_id.get() or new_request_id(),
+            session_id=ctx_session_id.get(),
+            environment=self._settings.resolved_env,
+            run_tag=ctx_run_tag.get() or self._settings.kairo_run_tag.strip(),
+        )
+        with bind_request_context(
+            request_id=recorder.request_id,
+            trace_id=trace_id,
+            session_id=recorder.session_id,
+            environment=recorder.environment,
+            run_tag=recorder.run_tag,
+            recorder=recorder,
+        ):
+            return self._run_traced(req, event_sink, t0, trace_id, created_at, recorder)
+
+    def _run_traced(
+        self,
+        req: InferRequest,
+        event_sink: EventSink | None,
+        t0: float,
+        trace_id: str,
+        created_at: str,
+        recorder: RunSpanRecorder,
+    ) -> TelemetryTrace:
         calls: list[CallTelemetry] = []
         dag: list[DagNodeState] = []
+        router_model = ""
 
         src_map: dict[InputMode, InjectionSource] = {
             InputMode.TEXT: "direct_text",
@@ -198,19 +252,44 @@ class KairoOrchestrator:
         }
         in_source = src_map[req.input_mode]
 
+        log_event(
+            "orchestrator",
+            "run_start",
+            input_mode=req.input_mode.value,
+            policy_mode=req.policy_mode.value,
+            query_preview=preview_text(req.query),
+            query_len=len(req.query),
+            has_frame=bool(req.has_captured_frame or req.media_id or req.media_ids),
+            has_stt=req.stt is not None,
+        )
+
         _emit(event_sink, "stage_update", {"stage": "Routing...", "trace_id": trace_id})
         _emit(event_sink, "node_state", {"id": "guard", "label": "Prompt Guard 22M", "status": "running", "latency_ms": 0.0, "detail": "Scanning input"})
 
         # Stage 0: Parallel Local CPU (Prompt Guard || ONNX Embedding Gates || Local Prefetch)
-        stage0_pool = concurrent.futures.ThreadPoolExecutor(max_workers=3)
-        f_pg = stage0_pool.submit(self._guard.inspect_input, req.query, in_source)
-        f_gates = stage0_pool.submit(self._gates.evaluate, req.query, req.stt)
-        f_pre = stage0_pool.submit(speculative_local_prefetch, req.query)
+        with trace_span("orchestrator", "stage0_screen") as s0_sp:
+            stage0_pool = concurrent.futures.ThreadPoolExecutor(max_workers=3)
+            f_pg = submit_traced(stage0_pool, self._guard.inspect_input, req.query, in_source)
+            f_gates = submit_traced(stage0_pool, self._gates.evaluate, req.query, req.stt)
+            f_pre = submit_traced(stage0_pool, speculative_local_prefetch, req.query)
 
-        security = f_pg.result()
-        gates = f_gates.result()
-        prefetch = f_pre.result()
-        stage0_pool.shutdown(wait=False)
+            security = f_pg.result()
+            gates = f_gates.result()
+            prefetch = f_pre.result()
+            stage0_pool.shutdown(wait=False)
+            s0_sp.set_attributes(
+                security_status=security.status,
+                malicious_prob=security.malicious_prob,
+                p_simple=gates.p_simple,
+                p_web=gates.p_web,
+                simple_passed=gates.simple_passed,
+                web_triggered=gates.web_triggered,
+                safety_veto=gates.safety_veto_reason or "",
+                calc_hits=len(prefetch.get("calc_hits", [])),
+                unit_hits=len(prefetch.get("unit_hits", [])),
+            )
+            if security.terminate_immediately:
+                s0_sp.set_status("blocked")
 
         if security.terminate_immediately:
             dag.append(DagNodeState(id="guard", label="Prompt Guard 22M", status="blocked", latency_ms=security.latency_ms, detail=f"p_mal={security.malicious_prob:.2f}"))
@@ -218,7 +297,10 @@ class KairoOrchestrator:
             dag.append(DagNodeState(id="exec", label="Execution", status="skipped", latency_ms=0.0, detail="0 calls"))
             _emit(event_sink, "node_state", {"id": "guard", "label": "Prompt Guard 22M", "status": "blocked", "latency_ms": security.latency_ms})
             _emit(event_sink, "security_terminated", {"trace_id": trace_id, "source": security.source, "malicious_prob": security.malicious_prob, "message": security.deterministic_reply})
-            return self._build_blocked_trace(req, trace_id, created_at, t0, security, gates, ControlPlaneSignals(skipped_clef=True), dag, calls)
+            return self._build_blocked_trace(
+                req, trace_id, created_at, t0, security, gates, ControlPlaneSignals(skipped_clef=True), dag, calls,
+                recorder=recorder, router_model="airgap_blocked",
+            )
 
         dag.append(DagNodeState(id="guard", label="Prompt Guard 22M", status="succeeded", latency_ms=security.latency_ms, detail=f"p_mal={security.malicious_prob:.2f}"))
         dag.append(DagNodeState(id="gates", label="ONNX Gates", status="succeeded", latency_ms=max(gates.simple_latency_ms, gates.web_latency_ms), detail=f"s={gates.p_simple:.2f} w={gates.p_web:.2f}"))
@@ -249,88 +331,131 @@ class KairoOrchestrator:
         )
 
         web_res: list[dict[str, str]] = []
-        if can_skip_clef:
-            signals = ControlPlaneSignals(
-                high_risk=0.05,
-                complexity_score=0.1,
-                router_entropy=0.1,
-                text_route="small_llm",
-                skipped_clef=True,
-            )
-            dag.append(DagNodeState(id="clef", label="Clef-Omni", status="skipped", latency_ms=0.0, detail="0 ms — ONNX simple gate"))
-            _emit(event_sink, "node_state", {"id": "clef", "label": "Clef-Omni", "status": "skipped", "latency_ms": 0.0})
-        else:
-            _emit(event_sink, "node_state", {"id": "clef", "label": "Clef-Omni", "status": "running", "latency_ms": 0.0, "detail": "7-signal routing"})
-            ctrl_pool = concurrent.futures.ThreadPoolExecutor(max_workers=2)
-            kb_titles = self._rag.list_titles() if self._rag is not None else None
-            f_cf = ctrl_pool.submit(
-                self._hub.call_clef,
-                req.query,
-                input_mode=req.input_mode,
-                has_captured_frame=has_frame,
-                stt=req.stt,
-                kb_titles=kb_titles,
-            )
-            spec_web_future = None
-            if gates.web_triggered or (not gates.gates_loaded and prefetch["recency_signal"]):
-                _emit(event_sink, "stage_update", {"stage": "Searching...", "trace_id": trace_id})
-                spec_web_future = ctrl_pool.submit(self._hub.call_tavily, req.query, depth="fast", max_results=2, use_cache=True)
-
-            signals, t_cf = f_cf.result()
-            calls.append(t_cf)
-            dag.append(DagNodeState(id="clef", label="Clef-Omni", status="succeeded", latency_ms=t_cf.wall_ms, detail=f"R={signals.high_risk:.2f} K={signals.complexity_score:.2f}"))
-            _emit(event_sink, "node_state", {"id": "clef", "label": "Clef-Omni", "status": "succeeded", "latency_ms": t_cf.wall_ms})
-
-            # Incoherent STT stop
-            if signals.is_incoherent >= 0.85:
-                ctrl_pool.shutdown(wait=False, cancel_futures=True)
-                return self._build_0llm_stop_trace(
-                    req, trace_id, created_at, t0, security, gates, signals, dag, calls,
-                    plan=ExecutionPlan.P_STOP_INCOHERENT,
-                    stop_reason="stop_incoherent",
-                    answer="Sorry, I didn't quite catch that — could you please repeat what you said?",
+        with trace_span("orchestrator", "stage1_control_plane") as s1_sp:
+            if can_skip_clef:
+                router_model = "onnx_simple_gate_bypass"
+                signals = ControlPlaneSignals(
+                    high_risk=0.05,
+                    complexity_score=0.1,
+                    router_entropy=0.1,
+                    text_route="small_llm",
+                    skipped_clef=True,
                 )
-
-            # Ambiguity-Before-Tools Invariant
-            q_low = req.query.lower()
-            acute_hazard = any(w in q_low for w in _ACUTE_HAZARD_TERMS)
-            is_voi_clarify = signals.irreducible_ambiguity >= 0.58 and not acute_hazard
-
-            if not is_voi_clarify:
-                # Hybrid Local RAG Retrieval (BM25 + ONNX dense RRF), independent of static router guesses
-                if self._rag is not None:
-                    chunks = self._rag.retrieve(req.query, top_k=3)
-                    prefetch["kb_hits"] = [ch.to_dict() for ch in chunks]
-                elif signals.needs_kb >= 0.40 or signals.high_risk >= 0.50:
-                    embed_fn = getattr(self._gates, "embed_text", None)
-                    prefetch["kb_hits"] = search_local_kb(req.query, top_k=2, embed_fn=embed_fn)
-
-                if spec_web_future is not None and (signals.needs_web >= 0.35 or gates.web_triggered or prefetch["recency_signal"]):
-                    web_res, t_web = spec_web_future.result()
-                    calls.append(t_web)
-                elif signals.needs_web >= 0.65:
+                s1_sp.set_status("skipped")
+                s1_sp.set_attributes(skipped_clef=True, router_model=router_model, vision_verdict=vision_verdict)
+                dag.append(DagNodeState(id="clef", label="Clef-Omni", status="skipped", latency_ms=0.0, detail="0 ms — ONNX simple gate"))
+                _emit(event_sink, "node_state", {"id": "clef", "label": "Clef-Omni", "status": "skipped", "latency_ms": 0.0})
+            else:
+                _emit(event_sink, "node_state", {"id": "clef", "label": "Clef-Omni", "status": "running", "latency_ms": 0.0, "detail": "7-signal routing"})
+                ctrl_pool = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+                kb_titles = self._rag.list_titles() if self._rag is not None else None
+                f_cf = submit_traced(
+                    ctrl_pool,
+                    self._hub.call_clef,
+                    req.query,
+                    input_mode=req.input_mode,
+                    has_captured_frame=has_frame,
+                    stt=req.stt,
+                    kb_titles=kb_titles,
+                )
+                spec_web_future = None
+                spec_web_launched = False
+                spec_web_cancelled = False
+                if gates.web_triggered or (not gates.gates_loaded and prefetch["recency_signal"]):
+                    spec_web_launched = True
                     _emit(event_sink, "stage_update", {"stage": "Searching...", "trace_id": trace_id})
-                    web_res, t_web = self._hub.call_tavily(req.query, depth="fast", max_results=2, use_cache=True)
-                    calls.append(t_web)
-            ctrl_pool.shutdown(wait=False, cancel_futures=True)
+                    spec_web_future = submit_traced(ctrl_pool, self._hub.call_tavily, req.query, depth="fast", max_results=2, use_cache=True)
 
-            # Point B: Pre-Synthesis Prompt Guard on retrieved RAG KB chunks
-            if prefetch.get("kb_hits"):
-                kb_snippets = [f"{h.get('title', '')} {h.get('text', '')}" for h in prefetch["kb_hits"]]
-                kb_sec = self._guard.inspect_external_snippets(kb_snippets, source="indirect_kb_retrieval")
-                if kb_sec.terminate_immediately:
-                    dag.append(DagNodeState(id="exec", label="KB Pre-Synth Guard", status="blocked", latency_ms=kb_sec.latency_ms, detail="indirect_kb_retrieval"))
-                    _emit(event_sink, "security_terminated", {"trace_id": trace_id, "source": kb_sec.source, "malicious_prob": kb_sec.malicious_prob, "message": kb_sec.deterministic_reply})
-                    return self._build_blocked_trace(req, trace_id, created_at, t0, kb_sec, gates, signals, dag, calls)
+                signals, t_cf = f_cf.result()
+                calls.append(t_cf)
+                router_model = t_cf.model if t_cf.ok and not signals.fallback_used else f"{t_cf.model}:fallback"
+                dag.append(DagNodeState(id="clef", label="Clef-Omni", status="succeeded", latency_ms=t_cf.wall_ms, detail=f"R={signals.high_risk:.2f} K={signals.complexity_score:.2f}"))
+                _emit(event_sink, "node_state", {"id": "clef", "label": "Clef-Omni", "status": "succeeded", "latency_ms": t_cf.wall_ms})
 
-            # Point B: Pre-Synthesis Prompt Guard on external web snippets
-            if web_res:
-                snippets = [f"{r.get('title', '')} {r.get('content', '')}" for r in web_res]
-                ext_sec = self._guard.inspect_external_snippets(snippets, source="indirect_web_search")
-                if ext_sec.terminate_immediately:
-                    dag.append(DagNodeState(id="exec", label="Web Pre-Synth Guard", status="blocked", latency_ms=ext_sec.latency_ms, detail="indirect_web_search"))
-                    _emit(event_sink, "security_terminated", {"trace_id": trace_id, "source": ext_sec.source, "malicious_prob": ext_sec.malicious_prob, "message": ext_sec.deterministic_reply})
-                    return self._build_blocked_trace(req, trace_id, created_at, t0, ext_sec, gates, signals, dag, calls)
+                # Incoherent STT stop
+                if signals.is_incoherent >= 0.85:
+                    spec_web_cancelled = spec_web_launched
+                    ctrl_pool.shutdown(wait=False, cancel_futures=True)
+                    s1_sp.set_attributes(
+                        skipped_clef=False,
+                        router_model=router_model,
+                        speculative_web_launched=spec_web_launched,
+                        speculative_web_cancelled=spec_web_cancelled,
+                        is_incoherent=signals.is_incoherent,
+                    )
+                    return self._build_0llm_stop_trace(
+                        req, trace_id, created_at, t0, security, gates, signals, dag, calls,
+                        plan=ExecutionPlan.P_STOP_INCOHERENT,
+                        stop_reason="stop_incoherent",
+                        answer="Sorry, I didn't quite catch that — could you please repeat what you said?",
+                        recorder=recorder,
+                        router_model=router_model,
+                    )
+
+                # Ambiguity-Before-Tools Invariant
+                q_low = req.query.lower()
+                acute_hazard = any(w in q_low for w in _ACUTE_HAZARD_TERMS)
+                is_voi_clarify = signals.irreducible_ambiguity >= 0.58 and not acute_hazard
+
+                if not is_voi_clarify:
+                    # Hybrid Local RAG Retrieval (BM25 + ONNX dense RRF), independent of static router guesses
+                    if self._rag is not None:
+                        chunks = self._rag.retrieve(req.query, top_k=3)
+                        prefetch["kb_hits"] = [ch.to_dict() for ch in chunks]
+                    elif signals.needs_kb >= 0.40 or signals.high_risk >= 0.50:
+                        embed_fn = getattr(self._gates, "embed_text", None)
+                        prefetch["kb_hits"] = search_local_kb(req.query, top_k=2, embed_fn=embed_fn)
+
+                    if spec_web_future is not None and (signals.needs_web >= 0.35 or gates.web_triggered or prefetch["recency_signal"]):
+                        web_res, t_web = spec_web_future.result()
+                        calls.append(t_web)
+                    elif signals.needs_web >= 0.65:
+                        _emit(event_sink, "stage_update", {"stage": "Searching...", "trace_id": trace_id})
+                        web_res, t_web = self._hub.call_tavily(req.query, depth="fast", max_results=2, use_cache=True)
+                        calls.append(t_web)
+                else:
+                    spec_web_cancelled = spec_web_launched
+                ctrl_pool.shutdown(wait=False, cancel_futures=True)
+
+                s1_sp.set_attributes(
+                    skipped_clef=False,
+                    router_model=router_model,
+                    fallback_used=signals.fallback_used,
+                    speculative_web_launched=spec_web_launched,
+                    speculative_web_cancelled=spec_web_cancelled,
+                    is_voi_clarify=is_voi_clarify,
+                    kb_hits_count=len(prefetch.get("kb_hits", [])),
+                    web_hits_count=len(web_res),
+                    vision_verdict=vision_verdict,
+                )
+                if signals.fallback_used:
+                    s1_sp.set_status("fallback")
+
+                # Point B: Pre-Synthesis Prompt Guard on retrieved RAG KB chunks
+                if prefetch.get("kb_hits"):
+                    kb_snippets = [f"{h.get('title', '')} {h.get('text', '')}" for h in prefetch["kb_hits"]]
+                    kb_sec = self._guard.inspect_external_snippets(kb_snippets, source="indirect_kb_retrieval")
+                    if kb_sec.terminate_immediately:
+                        s1_sp.set_status("blocked")
+                        dag.append(DagNodeState(id="exec", label="KB Pre-Synth Guard", status="blocked", latency_ms=kb_sec.latency_ms, detail="indirect_kb_retrieval"))
+                        _emit(event_sink, "security_terminated", {"trace_id": trace_id, "source": kb_sec.source, "malicious_prob": kb_sec.malicious_prob, "message": kb_sec.deterministic_reply})
+                        return self._build_blocked_trace(
+                            req, trace_id, created_at, t0, kb_sec, gates, signals, dag, calls,
+                            recorder=recorder, router_model=router_model,
+                        )
+
+                # Point B: Pre-Synthesis Prompt Guard on external web snippets
+                if web_res:
+                    snippets = [f"{r.get('title', '')} {r.get('content', '')}" for r in web_res]
+                    ext_sec = self._guard.inspect_external_snippets(snippets, source="indirect_web_search")
+                    if ext_sec.terminate_immediately:
+                        s1_sp.set_status("blocked")
+                        dag.append(DagNodeState(id="exec", label="Web Pre-Synth Guard", status="blocked", latency_ms=ext_sec.latency_ms, detail="indirect_web_search"))
+                        _emit(event_sink, "security_terminated", {"trace_id": trace_id, "source": ext_sec.source, "malicious_prob": ext_sec.malicious_prob, "message": ext_sec.deterministic_reply})
+                        return self._build_blocked_trace(
+                            req, trace_id, created_at, t0, ext_sec, gates, signals, dag, calls,
+                            recorder=recorder, router_model=router_model,
+                        )
 
         # Camera / vision necessity check
         wants_vision = (
@@ -345,6 +470,8 @@ class KairoOrchestrator:
                 plan=ExecutionPlan.P_STOP_MISSING_CAMERA,
                 stop_reason="stop_missing_camera",
                 answer="I need to see that to answer — please enable your camera or attach a photo and ask again.",
+                recorder=recorder,
+                router_model=router_model,
             )
 
         q_low = req.query.lower()
@@ -390,192 +517,233 @@ class KairoOrchestrator:
         stop_reason = ""
         img_raw_kb = 0
         img_sent_kb = 0
-        raw_imgs: list[bytes] = []
+        raw_imgs: list[tuple[bytes, int]] = []
+        media_assets: list[MediaAssetRef] = []
 
         _emit(event_sink, "node_state", {"id": "exec", "label": budget.plan.value, "status": "running", "latency_ms": 0.0, "detail": budget.band})
 
-        if budget.plan in (ExecutionPlan.P_VISION_SMALL, ExecutionPlan.P_VISION_LARGE):
-            _emit(event_sink, "stage_update", {"stage": "Looking...", "trace_id": trace_id})
-            for mid in attached_media_ids:
-                raw_bytes = self._media.get(mid)
-                if raw_bytes is not None:
-                    raw_imgs.append(raw_bytes)
-            if not raw_imgs:
-                return self._build_0llm_stop_trace(
-                    req, trace_id, created_at, t0, security, gates, signals, dag, calls,
-                    plan=ExecutionPlan.P_STOP_MISSING_CAMERA,
-                    stop_reason="stop_missing_camera_expired",
-                    answer="The captured frame expired — please snap or attach the image again.",
-                )
-            content_parts: list[dict[str, Any]] = [{"type": "text", "text": user_msg}]
-            for raw_bytes in raw_imgs:
-                data_uri, img_meta = compress_image_for_vlm(raw_bytes, budget.image_profile)
-                img_raw_kb += img_meta["raw_kb"]
-                img_sent_kb += img_meta["sent_kb"]
-                content_parts.append({"type": "image_url", "image_url": {"url": data_uri}})
-            vision_msgs = [
-                {"role": "system", "content": sys_base},
-                {"role": "user", "content": content_parts},
-            ]
-            if budget.plan == ExecutionPlan.P_VISION_LARGE:
-                ans, primary_tel = self._hub.call_openrouter_chat(
-                    self._settings.large_vision_model, vision_msgs, role="primary", max_tokens=budget.max_completion_tokens
-                )
-                if not primary_tel.ok or not ans:
-                    calls.append(primary_tel)
-                    escalated = True
+        with trace_span("orchestrator", "stage3_execute_plan", attributes={"plan": budget.plan.value, "band": budget.band}) as s3_sp:
+            if budget.plan in (ExecutionPlan.P_VISION_SMALL, ExecutionPlan.P_VISION_LARGE):
+                _emit(event_sink, "stage_update", {"stage": "Looking...", "trace_id": trace_id})
+                for mid in attached_media_ids:
+                    raw_bytes = self._media.get(mid)
+                    if raw_bytes is None:
+                        continue
+                    orig_kb_override = 0
+                    if hasattr(self._media, "persist"):
+                        rec = self._media.persist(mid)
+                        if rec is not None:
+                            orig_kb_override = int(getattr(rec, "orig_kb", 0) or 0)
+                            if hasattr(rec, "to_asset_ref"):
+                                media_assets.append(rec.to_asset_ref())
+                    raw_imgs.append((raw_bytes, orig_kb_override))
+                if not raw_imgs:
+                    s3_sp.set_status("skipped")
+                    s3_sp.set_attributes(stop_reason="stop_missing_camera_expired")
+                    return self._build_0llm_stop_trace(
+                        req, trace_id, created_at, t0, security, gates, signals, dag, calls,
+                        plan=ExecutionPlan.P_STOP_MISSING_CAMERA,
+                        stop_reason="stop_missing_camera_expired",
+                        answer="The captured frame expired — please snap or attach the image again.",
+                        recorder=recorder,
+                        router_model=router_model,
+                    )
+                if len(raw_imgs) == 1:
+                    compressed_list = [compress_image_for_vlm(raw_imgs[0][0], budget.image_profile)]
+                else:
+                    img_pool = concurrent.futures.ThreadPoolExecutor(max_workers=min(3, len(raw_imgs)))
+                    try:
+                        f_imgs = [
+                            submit_traced(img_pool, compress_image_for_vlm, item[0], budget.image_profile)
+                            for item in raw_imgs
+                        ]
+                        compressed_list = [f.result() for f in f_imgs]
+                    finally:
+                        img_pool.shutdown(wait=False)
+                content_parts: list[dict[str, Any]] = [{"type": "text", "text": user_msg}]
+                for (_, orig_kb_override), (data_uri, img_meta) in zip(raw_imgs, compressed_list):
+                    img_raw_kb += orig_kb_override if orig_kb_override > 0 else img_meta["raw_kb"]
+                    img_sent_kb += img_meta["sent_kb"]
+                    content_parts.append({"type": "image_url", "image_url": {"url": data_uri}})
+                vision_msgs = [
+                    {"role": "system", "content": sys_base},
+                    {"role": "user", "content": content_parts},
+                ]
+                if budget.plan == ExecutionPlan.P_VISION_LARGE:
+                    ans, primary_tel = self._hub.call_openrouter_chat(
+                        self._settings.large_vision_model, vision_msgs, role="primary", max_tokens=budget.max_completion_tokens
+                    )
+                    if not primary_tel.ok or not ans:
+                        calls.append(primary_tel)
+                        escalated = True
+                        ans, primary_tel = self._hub.call_groq_chat(
+                            "qwen/qwen3.8-27b",
+                            vision_msgs,
+                            role="escalated",
+                            reasoning_effort="none",
+                            max_completion_tokens=max(360, budget.max_completion_tokens),
+                        )
+                else:
                     ans, primary_tel = self._hub.call_groq_chat(
-                        "qwen/qwen3.8-27b",
-                        vision_msgs,
-                        role="escalated",
-                        reasoning_effort="none",
-                        max_completion_tokens=max(360, budget.max_completion_tokens),
+                        "qwen/qwen3.8-27b", vision_msgs, role="primary", reasoning_effort="none", max_completion_tokens=budget.max_completion_tokens
                     )
-            else:
-                ans, primary_tel = self._hub.call_groq_chat(
-                    "qwen/qwen3.8-27b", vision_msgs, role="primary", reasoning_effort="none", max_completion_tokens=budget.max_completion_tokens
-                )
-            calls.append(primary_tel)
-            stop_reason = "vision_complete"
-
-        elif budget.plan in (ExecutionPlan.P1_VOI_CLARIFY, ExecutionPlan.P2_FAST_SINGLE, ExecutionPlan.P3_WEB_FAST_SYNTH):
-            _emit(event_sink, "stage_update", {"stage": "Thinking...", "trace_id": trace_id})
-            ans, primary_tel, hedged, c_list = self._hedged_groq_call(
-                ("qwen/qwen3.8-27b", "none", budget.max_completion_tokens),
-                ("openai/gpt-oss-20b", "low", 260),
-                [{"role": "system", "content": sys_base}, {"role": "user", "content": user_msg}],
-                hedge_after_ms=budget.hedge_after_ms or 680.0,
-            )
-            calls.extend(c_list)
-            base_stop = {
-                ExecutionPlan.P1_VOI_CLARIFY: "voi_early_stop_clarify",
-                ExecutionPlan.P2_FAST_SINGLE: "fast_path_sufficient",
-                ExecutionPlan.P3_WEB_FAST_SYNTH: "web_grounded_fast_synth",
-            }[budget.plan]
-            stop_reason = base_stop + ("_hedged" if hedged else "")
-
-        elif budget.plan == ExecutionPlan.P3_REASON_SINGLE:
-            _emit(event_sink, "stage_update", {"stage": "Thinking...", "trace_id": trace_id})
-            ans, primary_tel, hedged, c_list = self._hedged_groq_call(
-                ("openai/gpt-oss-120b", "low", budget.max_completion_tokens),
-                ("openai/gpt-oss-20b", "low", 420),
-                [{"role": "system", "content": sys_base}, {"role": "user", "content": user_msg}],
-                hedge_after_ms=budget.hedge_after_ms or 1100.0,
-            )
-            calls.extend(c_list)
-            stop_reason = "reason_single_sufficient" + ("_hedged" if hedged else "")
-            tool_match = check_numeric_consistency(ans, prefetch)
-            sla_rem = self._settings.sla_ms - (time.perf_counter() - t0) * 1000.0
-            if (primary_tel.finish_reason == "length" or not ans or tool_match == 0.0) and sla_rem >= 320.0:
-                escalated = True
-                cont_prompt = (
-                    f"Query: {req.query}\nVerified Context: {ev or 'None'}\nPartial Answer: {ans}\n"
-                    "Finish or correct the answer cleanly and concisely with all exact final numbers."
-                )
-                ans2, tel2 = self._hub.call_groq_chat(
-                    "qwen/qwen3.8-27b",
-                    [{"role": "system", "content": SYSTEM_CONCISE}, {"role": "user", "content": cont_prompt}],
-                    role="escalated",
-                    reasoning_effort="none",
-                    max_completion_tokens=220,
-                )
-                calls.append(tel2)
-                if ans2:
-                    ans = (ans + "\n" + ans2).strip() if primary_tel.finish_reason == "length" and ans else ans2
-                    primary_tel = tel2
-                stop_reason = "auto_escalated_truncation_or_tool_mismatch"
-
-        elif budget.plan == ExecutionPlan.P4_SPEC_PARALLEL_VERIFY:
-            _emit(event_sink, "stage_update", {"stage": "Verifying...", "trace_id": trace_id})
-            verified = True
-            use_or = req.force_cross_provider_verify or budget.cross_provider_verify
-            par_pool = concurrent.futures.ThreadPoolExecutor(max_workers=2)
-            fa = par_pool.submit(
-                self._hub.call_groq_chat,
-                "openai/gpt-oss-120b",
-                [{"role": "system", "content": sys_base}, {"role": "user", "content": user_msg}],
-                role="primary",
-                reasoning_effort="low",
-                max_completion_tokens=budget.max_completion_tokens,
-            )
-            if use_or:
-                fb = par_pool.submit(
-                    self._hub.call_openrouter_chat,
-                    self._settings.verifier_model,
-                    [{"role": "system", "content": SYSTEM_INDEPENDENT_AUDIT}, {"role": "user", "content": user_msg}],
-                    role="verifier",
-                    max_tokens=140,
-                )
-            else:
-                fb = par_pool.submit(
-                    self._hub.call_groq_chat,
-                    "qwen/qwen3.8-27b",
-                    [{"role": "system", "content": SYSTEM_INDEPENDENT_AUDIT}, {"role": "user", "content": user_msg}],
-                    role="verifier",
-                    reasoning_effort="none",
-                    max_completion_tokens=130,
-                )
-
-            wait_cap = max(0.75, min(1.35, (self._settings.sla_ms - (time.perf_counter() - t0) * 1000.0 - 250.0) / 1000.0))
-            done_set, _ = concurrent.futures.wait([fa, fb], timeout=wait_cap, return_when=concurrent.futures.ALL_COMPLETED)
-            if fb in done_set:
-                raw_b, tel_b = fb.result()
-                calls.append(tel_b)
-                audit_b = safe_parse_json(raw_b)
-            else:
-                audit_b = {}
-
-            if fa in done_set:
-                ans, primary_tel = fa.result()
                 calls.append(primary_tel)
-                par_pool.shutdown(wait=False)
-            else:
-                # Cross-family-safe tail-hedge: NEVER hedge onto Stream B's qwen3.8 family!
-                hedged = True
-                par_pool.shutdown(wait=False, cancel_futures=True)
-                ans, primary_tel = self._hub.call_groq_chat(
-                    "openai/gpt-oss-20b",
+                stop_reason = "vision_complete"
+
+            elif budget.plan in (ExecutionPlan.P1_VOI_CLARIFY, ExecutionPlan.P2_FAST_SINGLE, ExecutionPlan.P3_WEB_FAST_SYNTH):
+                _emit(event_sink, "stage_update", {"stage": "Thinking...", "trace_id": trace_id})
+                ans, primary_tel, hedged, c_list = self._hedged_groq_call(
+                    ("qwen/qwen3.8-27b", "none", budget.max_completion_tokens),
+                    ("openai/gpt-oss-20b", "low", 260),
                     [{"role": "system", "content": sys_base}, {"role": "user", "content": user_msg}],
-                    role="primary_hedge",
-                    reasoning_effort="low",
-                    max_completion_tokens=420,
+                    hedge_after_ms=budget.hedge_after_ms or 680.0,
                 )
-                calls.append(primary_tel)
+                calls.extend(c_list)
+                base_stop = {
+                    ExecutionPlan.P1_VOI_CLARIFY: "voi_early_stop_clarify",
+                    ExecutionPlan.P2_FAST_SINGLE: "fast_path_sufficient",
+                    ExecutionPlan.P3_WEB_FAST_SYNTH: "web_grounded_fast_synth",
+                }[budget.plan]
+                stop_reason = base_stop + ("_hedged" if hedged else "")
 
-            rec = reconcile_cross_family(ans, audit_b, prefetch)
-            cross_agree = rec.agreed
-            reconcile_note = rec.note
-            if primary_tel.finish_reason == "length" or not ans:
-                cross_agree = False
-                reconcile_note = "primary_truncated"
-
-            if cross_agree:
-                stop_reason = "parallel_cross_family_consensus" + ("_hedged" if hedged else "")
-            else:
+            elif budget.plan == ExecutionPlan.P3_REASON_SINGLE:
+                _emit(event_sink, "stage_update", {"stage": "Thinking...", "trace_id": trace_id})
+                ans, primary_tel, hedged, c_list = self._hedged_groq_call(
+                    ("openai/gpt-oss-120b", "low", budget.max_completion_tokens),
+                    ("openai/gpt-oss-20b", "low", 420),
+                    [{"role": "system", "content": sys_base}, {"role": "user", "content": user_msg}],
+                    hedge_after_ms=budget.hedge_after_ms or 1100.0,
+                )
+                calls.extend(c_list)
+                stop_reason = "reason_single_sufficient" + ("_hedged" if hedged else "")
+                tool_match = check_numeric_consistency(ans, prefetch)
                 sla_rem = self._settings.sla_ms - (time.perf_counter() - t0) * 1000.0
-                if sla_rem >= 320.0:
+                if (primary_tel.finish_reason == "length" or not ans or tool_match == 0.0) and sla_rem >= 320.0:
                     escalated = True
-                    adj_prompt = (
-                        f"User Query: {req.query}\nVerified Context: {ev or 'None'}\n"
-                        f"Model A: {ans[:360]}\nModel B Audit: {json.dumps(audit_b)[:260]}\n"
-                        f"Discrepancy: {reconcile_note}\nGive the single safest, exact, concise answer (2-3 sentences)."
+                    cont_prompt = (
+                        f"Query: {req.query}\nVerified Context: {ev or 'None'}\nPartial Answer: {ans}\n"
+                        "Finish or correct the answer cleanly and concisely with all exact final numbers."
                     )
-                    ans_adj, tel_adj = self._hub.call_groq_chat(
+                    ans2, tel2 = self._hub.call_groq_chat(
                         "qwen/qwen3.8-27b",
-                        [{"role": "system", "content": SYSTEM_CONCISE}, {"role": "user", "content": adj_prompt}],
-                        role="adjudicator",
+                        [{"role": "system", "content": SYSTEM_CONCISE}, {"role": "user", "content": cont_prompt}],
+                        role="escalated",
                         reasoning_effort="none",
                         max_completion_tokens=220,
                     )
-                    calls.append(tel_adj)
-                    if ans_adj:
-                        ans, primary_tel = ans_adj, tel_adj
-                    stop_reason = f"adjudicated_divergence:{reconcile_note}"
-                elif signals.high_risk >= 0.65 and not ans:
-                    stop_reason = "abstain_safe"
-                    ans = "Safety Caution: Unable to verify within the latency budget. Please confirm with a qualified clinician or safety reference before acting."
+                    calls.append(tel2)
+                    if ans2:
+                        ans = (ans + "\n" + ans2).strip() if primary_tel.finish_reason == "length" and ans else ans2
+                        primary_tel = tel2
+                    stop_reason = "auto_escalated_truncation_or_tool_mismatch"
+
+            elif budget.plan == ExecutionPlan.P4_SPEC_PARALLEL_VERIFY:
+                _emit(event_sink, "stage_update", {"stage": "Verifying...", "trace_id": trace_id})
+                verified = True
+                use_or = req.force_cross_provider_verify or budget.cross_provider_verify
+                par_pool = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+                fa = submit_traced(
+                    par_pool,
+                    self._hub.call_groq_chat,
+                    "openai/gpt-oss-120b",
+                    [{"role": "system", "content": sys_base}, {"role": "user", "content": user_msg}],
+                    role="primary",
+                    reasoning_effort="low",
+                    max_completion_tokens=budget.max_completion_tokens,
+                )
+                if use_or:
+                    fb = submit_traced(
+                        par_pool,
+                        self._hub.call_openrouter_chat,
+                        self._settings.verifier_model,
+                        [{"role": "system", "content": SYSTEM_INDEPENDENT_AUDIT}, {"role": "user", "content": user_msg}],
+                        role="verifier",
+                        max_tokens=140,
+                    )
                 else:
-                    stop_reason = "sla_deadline_best_available"
+                    fb = submit_traced(
+                        par_pool,
+                        self._hub.call_groq_chat,
+                        "qwen/qwen3.8-27b",
+                        [{"role": "system", "content": SYSTEM_INDEPENDENT_AUDIT}, {"role": "user", "content": user_msg}],
+                        role="verifier",
+                        reasoning_effort="none",
+                        max_completion_tokens=130,
+                    )
+
+                wait_cap = max(0.75, min(1.35, (self._settings.sla_ms - (time.perf_counter() - t0) * 1000.0 - 250.0) / 1000.0))
+                done_set, _ = concurrent.futures.wait([fa, fb], timeout=wait_cap, return_when=concurrent.futures.ALL_COMPLETED)
+                if fb in done_set:
+                    raw_b, tel_b = fb.result()
+                    calls.append(tel_b)
+                    audit_b = safe_parse_json(raw_b)
+                else:
+                    audit_b = {}
+
+                if fa in done_set:
+                    ans, primary_tel = fa.result()
+                    calls.append(primary_tel)
+                    par_pool.shutdown(wait=False)
+                else:
+                    # Cross-family-safe tail-hedge: NEVER hedge onto Stream B's qwen3.8 family!
+                    hedged = True
+                    par_pool.shutdown(wait=False, cancel_futures=True)
+                    ans, primary_tel = self._hub.call_groq_chat(
+                        "openai/gpt-oss-20b",
+                        [{"role": "system", "content": sys_base}, {"role": "user", "content": user_msg}],
+                        role="primary_hedge",
+                        reasoning_effort="low",
+                        max_completion_tokens=420,
+                    )
+                    calls.append(primary_tel)
+
+                rec = reconcile_cross_family(ans, audit_b, prefetch)
+                cross_agree = rec.agreed
+                reconcile_note = rec.note
+                if primary_tel.finish_reason == "length" or not ans:
+                    cross_agree = False
+                    reconcile_note = "primary_truncated"
+
+                if cross_agree:
+                    stop_reason = "parallel_cross_family_consensus" + ("_hedged" if hedged else "")
+                else:
+                    sla_rem = self._settings.sla_ms - (time.perf_counter() - t0) * 1000.0
+                    if sla_rem >= 320.0:
+                        escalated = True
+                        adj_prompt = (
+                            f"User Query: {req.query}\nVerified Context: {ev or 'None'}\n"
+                            f"Model A: {ans[:360]}\nModel B Audit: {json.dumps(audit_b)[:260]}\n"
+                            f"Discrepancy: {reconcile_note}\nGive the single safest, exact, concise answer (2-3 sentences)."
+                        )
+                        ans_adj, tel_adj = self._hub.call_groq_chat(
+                            "qwen/qwen3.8-27b",
+                            [{"role": "system", "content": SYSTEM_CONCISE}, {"role": "user", "content": adj_prompt}],
+                            role="adjudicator",
+                            reasoning_effort="none",
+                            max_completion_tokens=220,
+                        )
+                        calls.append(tel_adj)
+                        if ans_adj:
+                            ans, primary_tel = ans_adj, tel_adj
+                        stop_reason = f"adjudicated_divergence:{reconcile_note}"
+                    elif signals.high_risk >= 0.65 and not ans:
+                        stop_reason = "abstain_safe"
+                        ans = "Safety Caution: Unable to verify within the latency budget. Please confirm with a qualified clinician or safety reference before acting."
+                    else:
+                        stop_reason = "sla_deadline_best_available"
+
+            s3_sp.set_attributes(
+                plan=budget.plan.value,
+                hedged=hedged,
+                escalated=escalated,
+                verified=verified,
+                cross_family_agree=cross_agree,
+                reconcile_note=reconcile_note,
+                stop_reason=stop_reason,
+                primary_model=primary_tel.model if primary_tel else "",
+                primary_ok=primary_tel.ok if primary_tel else True,
+                media_assets_count=len(media_assets),
+            )
 
         def _compute_conf_and_feats() -> tuple[dict[str, Any], Any]:
             r_ratio = (primary_tel.reasoning_tokens / max(primary_tel.completion_tokens, 1)) if primary_tel else 0.0
@@ -598,109 +766,129 @@ class KairoOrchestrator:
             }
             return f, calibrated_confidence(f, ans)
 
-        feats, conf = _compute_conf_and_feats()
+        with trace_span("orchestrator", "stage4_confidence_stop") as s4_sp:
+            feats, conf = _compute_conf_and_feats()
 
-        # Confidence-driven escalation (skip P1_VOI_CLARIFY, which intentionally asks a clarifying question)
-        if budget.plan != ExecutionPlan.P1_VOI_CLARIFY and not stop_reason.startswith("abstain"):
-            sla_rem = self._settings.sla_ms - (time.perf_counter() - t0) * 1000.0
-            can_esc = (not escalated) and budget.plan in (
-                ExecutionPlan.P2_FAST_SINGLE,
-                ExecutionPlan.P3_WEB_FAST_SYNTH,
-                ExecutionPlan.P3_REASON_SINGLE,
-                ExecutionPlan.P_VISION_SMALL,
-            )
-            min_esc_sla = 400.0 if budget.plan == ExecutionPlan.P_VISION_SMALL else 320.0
-            gate_dec = evaluate_confidence_gate(
-                conf,
-                high_risk=signals.high_risk,
-                call_ok=(primary_tel.ok if primary_tel is not None else True),
-                answer=ans,
-                sla_rem_ms=sla_rem,
-                can_escalate=can_esc,
-                min_escalate_sla_ms=min_esc_sla,
-            )
+            # Confidence-driven escalation (skip P1_VOI_CLARIFY, which intentionally asks a clarifying question)
+            if budget.plan != ExecutionPlan.P1_VOI_CLARIFY and not stop_reason.startswith("abstain"):
+                sla_rem = self._settings.sla_ms - (time.perf_counter() - t0) * 1000.0
+                can_esc = (not escalated) and budget.plan in (
+                    ExecutionPlan.P2_FAST_SINGLE,
+                    ExecutionPlan.P3_WEB_FAST_SYNTH,
+                    ExecutionPlan.P3_REASON_SINGLE,
+                    ExecutionPlan.P_VISION_SMALL,
+                )
+                min_esc_sla = 400.0 if budget.plan == ExecutionPlan.P_VISION_SMALL else 320.0
+                gate_dec = evaluate_confidence_gate(
+                    conf,
+                    high_risk=signals.high_risk,
+                    call_ok=(primary_tel.ok if primary_tel is not None else True),
+                    answer=ans,
+                    sla_rem_ms=sla_rem,
+                    can_escalate=can_esc,
+                    min_escalate_sla_ms=min_esc_sla,
+                )
 
-            if gate_dec.action == "escalate":
-                _emit(event_sink, "stage_update", {"stage": "Escalating...", "trace_id": trace_id})
-                if budget.plan == ExecutionPlan.P_VISION_SMALL and raw_imgs:
-                    escalated = True
-                    hq_parts: list[dict[str, Any]] = [{"type": "text", "text": user_msg}]
-                    hq_sent_total = 0
-                    for raw_bytes in raw_imgs:
-                        hq_uri, hq_meta = compress_image_for_vlm(raw_bytes, "large_vision_hq")
-                        hq_sent_total += hq_meta["sent_kb"]
-                        hq_parts.append({"type": "image_url", "image_url": {"url": hq_uri}})
-                    img_sent_kb = hq_sent_total
-                    hq_msgs = [
-                        {"role": "system", "content": sys_base},
-                        {"role": "user", "content": hq_parts},
-                    ]
-                    ans_esc, tel_esc = self._hub.call_openrouter_chat(
-                        self._settings.large_vision_model,
-                        hq_msgs,
-                        role="escalated",
-                        max_tokens=max(budget.max_completion_tokens, 360),
-                    )
-                    calls.append(tel_esc)
-                    if tel_esc.ok and ans_esc:
-                        ans, primary_tel = ans_esc, tel_esc
-                        stop_reason = f"confidence_escalated_vision_hq:{gate_dec.reason}"
-                elif budget.plan in (ExecutionPlan.P2_FAST_SINGLE, ExecutionPlan.P3_WEB_FAST_SYNTH):
-                    escalated = True
-                    # Solve independently from scratch without feeding a weak/uncertain draft that causes refusal anchoring
-                    ans_esc, tel_esc = self._hub.call_groq_chat(
-                        "openai/gpt-oss-120b",
-                        [{"role": "system", "content": sys_base}, {"role": "user", "content": user_msg}],
-                        role="escalated",
-                        reasoning_effort="low",
-                        max_completion_tokens=560,
-                    )
-                    calls.append(tel_esc)
-                    if tel_esc.ok and ans_esc:
-                        ans, primary_tel = ans_esc, tel_esc
-                        stop_reason = f"confidence_escalated_reason:{gate_dec.reason}"
-                elif budget.plan == ExecutionPlan.P3_REASON_SINGLE:
-                    escalated = True
-                    esc_prompt = (
-                        f"Query: {req.query}\nVerified Context: {ev or 'None'}\nPartial Answer: {ans}\n"
-                        "Finish or correct the answer cleanly and concisely with all exact final numbers."
-                    )
-                    ans_esc, tel_esc = self._hub.call_groq_chat(
-                        "qwen/qwen3.8-27b",
-                        [{"role": "system", "content": SYSTEM_CONCISE}, {"role": "user", "content": esc_prompt}],
-                        role="escalated",
-                        reasoning_effort="none",
-                        max_completion_tokens=260,
-                    )
-                    calls.append(tel_esc)
-                    if tel_esc.ok and ans_esc:
-                        ans, primary_tel = ans_esc, tel_esc
-                        stop_reason = f"confidence_escalated_reason:{gate_dec.reason}"
+                if gate_dec.action == "escalate":
+                    _emit(event_sink, "stage_update", {"stage": "Escalating...", "trace_id": trace_id})
+                    if budget.plan == ExecutionPlan.P_VISION_SMALL and raw_imgs:
+                        escalated = True
+                        if len(raw_imgs) == 1:
+                            hq_list = [compress_image_for_vlm(raw_imgs[0][0], "large_vision_hq")]
+                        else:
+                            hq_pool = concurrent.futures.ThreadPoolExecutor(max_workers=min(3, len(raw_imgs)))
+                            try:
+                                f_hqs = [
+                                    submit_traced(hq_pool, compress_image_for_vlm, item[0], "large_vision_hq")
+                                    for item in raw_imgs
+                                ]
+                                hq_list = [f.result() for f in f_hqs]
+                            finally:
+                                hq_pool.shutdown(wait=False)
+                        hq_parts: list[dict[str, Any]] = [{"type": "text", "text": user_msg}]
+                        hq_sent_total = 0
+                        for hq_uri, hq_meta in hq_list:
+                            hq_sent_total += hq_meta["sent_kb"]
+                            hq_parts.append({"type": "image_url", "image_url": {"url": hq_uri}})
+                        img_sent_kb = hq_sent_total
+                        hq_msgs = [
+                            {"role": "system", "content": sys_base},
+                            {"role": "user", "content": hq_parts},
+                        ]
+                        ans_esc, tel_esc = self._hub.call_openrouter_chat(
+                            self._settings.large_vision_model,
+                            hq_msgs,
+                            role="escalated",
+                            max_tokens=max(budget.max_completion_tokens, 360),
+                        )
+                        calls.append(tel_esc)
+                        if tel_esc.ok and ans_esc:
+                            ans, primary_tel = ans_esc, tel_esc
+                            stop_reason = f"confidence_escalated_vision_hq:{gate_dec.reason}"
+                    elif budget.plan in (ExecutionPlan.P2_FAST_SINGLE, ExecutionPlan.P3_WEB_FAST_SYNTH):
+                        escalated = True
+                        # Solve independently from scratch without feeding a weak/uncertain draft that causes refusal anchoring
+                        ans_esc, tel_esc = self._hub.call_groq_chat(
+                            "openai/gpt-oss-120b",
+                            [{"role": "system", "content": sys_base}, {"role": "user", "content": user_msg}],
+                            role="escalated",
+                            reasoning_effort="low",
+                            max_completion_tokens=560,
+                        )
+                        calls.append(tel_esc)
+                        if tel_esc.ok and ans_esc:
+                            ans, primary_tel = ans_esc, tel_esc
+                            stop_reason = f"confidence_escalated_reason:{gate_dec.reason}"
+                    elif budget.plan == ExecutionPlan.P3_REASON_SINGLE:
+                        escalated = True
+                        esc_prompt = (
+                            f"Query: {req.query}\nVerified Context: {ev or 'None'}\nPartial Answer: {ans}\n"
+                            "Finish or correct the answer cleanly and concisely with all exact final numbers."
+                        )
+                        ans_esc, tel_esc = self._hub.call_groq_chat(
+                            "qwen/qwen3.8-27b",
+                            [{"role": "system", "content": SYSTEM_CONCISE}, {"role": "user", "content": esc_prompt}],
+                            role="escalated",
+                            reasoning_effort="none",
+                            max_completion_tokens=260,
+                        )
+                        calls.append(tel_esc)
+                        if tel_esc.ok and ans_esc:
+                            ans, primary_tel = ans_esc, tel_esc
+                            stop_reason = f"confidence_escalated_reason:{gate_dec.reason}"
 
-                feats, conf = _compute_conf_and_feats()
+                    feats, conf = _compute_conf_and_feats()
 
-            # Final confidence termination / safe abstention gate
-            final_dec = evaluate_confidence_gate(
-                conf,
-                high_risk=signals.high_risk,
-                call_ok=(primary_tel.ok if primary_tel is not None else True),
-                answer=ans,
-                sla_rem_ms=0.0,
-                can_escalate=False,
-            )
-            if final_dec.action == "abstain":
-                if signals.high_risk >= 0.55:
-                    stop_reason = "abstain_safe"
-                    ans = (
-                        "Safety Caution: Unable to verify a high-confidence answer within the safety threshold. "
-                        "Please confirm with a qualified clinician or authoritative safety reference before acting."
-                    )
-                else:
-                    stop_reason = f"abstain_low_confidence:{final_dec.reason}"
-                    if budget.plan in (ExecutionPlan.P_VISION_SMALL, ExecutionPlan.P_VISION_LARGE):
-                        ans = "Unable to inspect the image with sufficient confidence — please retake or attach a clearer image and try again."
+                # Final confidence termination / safe abstention gate
+                final_dec = evaluate_confidence_gate(
+                    conf,
+                    high_risk=signals.high_risk,
+                    call_ok=(primary_tel.ok if primary_tel is not None else True),
+                    answer=ans,
+                    sla_rem_ms=0.0,
+                    can_escalate=False,
+                )
+                if final_dec.action == "abstain":
+                    if signals.high_risk >= 0.55:
+                        stop_reason = "abstain_safe"
+                        ans = (
+                            "Safety Caution: Unable to verify a high-confidence answer within the safety threshold. "
+                            "Please confirm with a qualified clinician or authoritative safety reference before acting."
+                        )
                     else:
-                        ans = "Unable to answer with sufficient confidence within the latency budget. Please clarify or try again."
+                        stop_reason = f"abstain_low_confidence:{final_dec.reason}"
+                        if budget.plan in (ExecutionPlan.P_VISION_SMALL, ExecutionPlan.P_VISION_LARGE):
+                            ans = "Unable to inspect the image with sufficient confidence — please retake or attach a clearer image and try again."
+                        else:
+                            ans = "Unable to answer with sufficient confidence within the latency budget. Please clarify or try again."
+            s4_sp.set_attributes(
+                calibrated=conf.calibrated,
+                raw_heuristic=conf.raw_heuristic,
+                threshold=conf.threshold,
+                escalated=escalated,
+                abstained=stop_reason.startswith("abstain"),
+                stop_reason=stop_reason,
+            )
 
         _emit(event_sink, "stage_update", {"stage": "Writing...", "trace_id": trace_id})
         dag.append(
@@ -723,9 +911,15 @@ class KairoOrchestrator:
         citations = [{"title": h["title"], "kind": "kb", "snippet": h["text"][:140]} for h in prefetch.get("kb_hits", [])]
         citations.extend({"title": w.get("title", "Web"), "kind": "web", "url": w.get("url", ""), "snippet": w.get("content", "")[:140]} for w in web_res)
 
+        spans = recorder.spans()
         trace = TelemetryTrace(
             trace_id=trace_id,
             created_at=created_at,
+            request_id=recorder.request_id,
+            session_id=recorder.session_id,
+            environment=recorder.environment,
+            run_tag=recorder.run_tag,
+            router_model=router_model,
             query=req.query,
             input_mode=req.input_mode,
             policy_mode=req.policy_mode,
@@ -753,14 +947,41 @@ class KairoOrchestrator:
             image_raw_kb=img_raw_kb,
             image_sent_kb=img_sent_kb,
             image_kb_saved=max(0, img_raw_kb - img_sent_kb),
+            media_assets=media_assets,
             security=security,
             gates=gates,
             signals=signals,
             budget=budget,
+            stt=req.stt,
             calls=calls,
+            spans=spans,
             dag_nodes=dag,
             citations=citations,
             tool_outputs={"calc_hits": prefetch.get("calc_hits", []), "unit_hits": prefetch.get("unit_hits", []), "web_results": web_res},
+        )
+        log_event(
+            "orchestrator",
+            "run_complete",
+            duration_ms=wall_ms,
+            plan=trace.plan.value,
+            band=trace.band,
+            router_model=trace.router_model,
+            skipped_clef=trace.signals.skipped_clef,
+            under_sla=trace.under_sla,
+            blocked=trace.blocked,
+            abstained=trace.abstained,
+            verified=trace.verified,
+            escalated=trace.escalated,
+            hedged=trace.hedged,
+            cross_family_agree=trace.cross_family_agree,
+            stop_reason=trace.stop_reason,
+            calibrated_conf=trace.confidence.calibrated,
+            total_equiv_usd=trace.cost.total_equiv_usd,
+            total_tokens=trace.total_tokens,
+            llm_calls=trace.llm_calls,
+            span_count=len(spans),
+            citations_count=len(citations),
+            media_assets_count=len(media_assets),
         )
         _emit(event_sink, "stage_update", {"stage": "Done", "trace_id": trace_id})
         _emit(event_sink, "final_response", trace.model_dump())
@@ -777,14 +998,23 @@ class KairoOrchestrator:
         signals: ControlPlaneSignals,
         dag: list[DagNodeState],
         calls: list[CallTelemetry],
+        *,
+        recorder: RunSpanRecorder | None = None,
+        router_model: str = "airgap_blocked",
     ) -> TelemetryTrace:
         wall_ms = round((time.perf_counter() - t0) * 1000.0, 1)
         cost, tot_tok, r_tok, _ = _compute_cost(calls)
         budget = BudgetEnvelope(plan=ExecutionPlan.P0_BLOCK, band="B0_ZERO", max_completion_tokens=0, reasoning_effort="none", reason=f"prompt_guard:{security.source}")
         conf = calibrated_confidence({"high_risk": 1.0}, security.deterministic_reply or "blocked")
+        spans = recorder.spans() if recorder is not None else []
         trace = TelemetryTrace(
             trace_id=trace_id,
             created_at=created_at,
+            request_id=recorder.request_id if recorder else "",
+            session_id=recorder.session_id if recorder else "",
+            environment=recorder.environment if recorder else self._settings.resolved_env,
+            run_tag=recorder.run_tag if recorder else self._settings.kairo_run_tag.strip(),
+            router_model=router_model,
             query=req.query,
             input_mode=req.input_mode,
             policy_mode=req.policy_mode,
@@ -807,8 +1037,23 @@ class KairoOrchestrator:
             gates=gates,
             signals=signals,
             budget=budget,
+            stt=req.stt,
             calls=calls,
+            spans=spans,
             dag_nodes=dag,
+        )
+        log_event(
+            "orchestrator",
+            "run_complete",
+            level=logging.WARNING,
+            duration_ms=wall_ms,
+            plan=trace.plan.value,
+            router_model=router_model,
+            blocked=True,
+            security_source=security.source,
+            malicious_prob=security.malicious_prob,
+            stop_reason=trace.stop_reason,
+            span_count=len(spans),
         )
         return trace
 
@@ -827,15 +1072,23 @@ class KairoOrchestrator:
         plan: ExecutionPlan,
         stop_reason: str,
         answer: str,
+        recorder: RunSpanRecorder | None = None,
+        router_model: str = "",
     ) -> TelemetryTrace:
         wall_ms = round((time.perf_counter() - t0) * 1000.0, 1)
         cost, tot_tok, r_tok, _ = _compute_cost(calls)
         budget = BudgetEnvelope(plan=plan, band="B0_ZERO", max_completion_tokens=0, reasoning_effort="none", reason=stop_reason)
         conf = calibrated_confidence({"irreducible_ambiguity": signals.irreducible_ambiguity}, answer)
         dag.append(DagNodeState(id="stop", label=plan.value, status="succeeded", latency_ms=0.0, detail="0-LLM exit"))
-        return TelemetryTrace(
+        spans = recorder.spans() if recorder is not None else []
+        trace = TelemetryTrace(
             trace_id=trace_id,
             created_at=created_at,
+            request_id=recorder.request_id if recorder else "",
+            session_id=recorder.session_id if recorder else "",
+            environment=recorder.environment if recorder else self._settings.resolved_env,
+            run_tag=recorder.run_tag if recorder else self._settings.kairo_run_tag.strip(),
+            router_model=router_model,
             query=req.query,
             input_mode=req.input_mode,
             policy_mode=req.policy_mode,
@@ -857,6 +1110,19 @@ class KairoOrchestrator:
             gates=gates,
             signals=signals,
             budget=budget,
+            stt=req.stt,
             calls=calls,
+            spans=spans,
             dag_nodes=dag,
         )
+        log_event(
+            "orchestrator",
+            "run_complete",
+            duration_ms=wall_ms,
+            plan=trace.plan.value,
+            router_model=router_model,
+            abstained=True,
+            stop_reason=stop_reason,
+            span_count=len(spans),
+        )
+        return trace

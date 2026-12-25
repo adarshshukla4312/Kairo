@@ -1,6 +1,7 @@
-import { Component, type ReactNode, useCallback, useRef, useState } from "react";
+import { Component, type ErrorInfo, type ReactNode, useCallback, useRef, useState } from "react";
 import { ArrowUp } from "@phosphor-icons/react";
 import { streamInfer, uploadMedia } from "./api/client";
+import { logClientEvent } from "./lib/logger";
 import { BenchmarksView } from "./components/control-room/BenchmarksView";
 import { CompareView } from "./components/control-room/CompareView";
 import {
@@ -27,6 +28,12 @@ class ErrorBoundary extends Component<{ children: ReactNode }, { hasError: boole
   state = { hasError: false, message: "" };
   static getDerivedStateFromError(err: Error) {
     return { hasError: true, message: err.message };
+  }
+  componentDidCatch(error: Error, info: ErrorInfo) {
+    logClientEvent("error", "ui.error_boundary", "render_crash", {
+      message: error.message,
+      componentStack: info.componentStack?.slice(0, 400),
+    });
   }
   render() {
     if (this.state.hasError) {
@@ -87,6 +94,12 @@ export default function App() {
 
     const ctrl = new AbortController();
     abortRef.current = ctrl;
+    logClientEvent("info", "ui.app", "turn_submit", {
+      turn_id: turnId,
+      input_mode: payload.input_mode,
+      has_media: Boolean(payload.media_id || payload.media_ids?.length || payload.has_captured_frame),
+      query_len: payload.query.length,
+    });
 
     try {
       await streamInfer(
@@ -103,6 +116,13 @@ export default function App() {
         {
           onStage: (stage) => setStageText(stage),
           onFinal: (tr) => {
+            logClientEvent(
+              "info",
+              "ui.app",
+              "turn_complete",
+              { turn_id: turnId, plan: tr.plan, under_sla: tr.under_sla, blocked: tr.blocked },
+              { request_id: tr.request_id, trace_id: tr.trace_id, duration_ms: tr.wall_ms }
+            );
             setTurns((prev) =>
               prev.map((t) => (t.id === turnId ? { ...t, trace: tr, pending: false } : t))
             );
@@ -111,8 +131,11 @@ export default function App() {
         ctrl.signal
       );
     } catch (err) {
-      if ((err as Error).name !== "AbortError") {
+      if ((err as Error).name === "AbortError") {
+        logClientEvent("info", "ui.app", "turn_aborted", { turn_id: turnId });
+      } else {
         const msg = err instanceof Error ? err.message : "Inference failed";
+        logClientEvent("error", "ui.app", "turn_error", { turn_id: turnId, error: msg });
         setTurns((prev) =>
           prev.map((t) => (t.id === turnId ? { ...t, pending: false, error: msg } : t))
         );

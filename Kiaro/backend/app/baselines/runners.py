@@ -24,6 +24,8 @@ from app.contracts import (
 from app.engine.confidence import calibrated_confidence
 from app.engine.orchestrator import SYSTEM_CONCISE, GuardSeam, ProviderSeam
 from app.providers.hub import safe_parse_json
+from app.telemetry.logging import ctx_environment, ctx_request_id, ctx_run_tag, ctx_session_id, log_event
+from app.telemetry.tracing import RunSpanRecorder, bind_request_context, new_request_id, trace_span
 from app.tools.local_tools import speculative_local_prefetch
 
 BaselineName = Literal["FIXED_SMALL", "FIXED_LARGE_DIRECT", "FIXED_LARGE_SERIAL", "OLD_SERIAL_KAIRO"]
@@ -48,6 +50,8 @@ def _build_baseline_trace(
     prefetch: dict[str, Any] | None = None,
     web_res: list[dict[str, str]] | None = None,
     verdict_pass: bool | None = None,
+    recorder: RunSpanRecorder | None = None,
+    router_model: str = "",
 ) -> TelemetryTrace:
     prefetch = prefetch or {}
     web_res = web_res or []
@@ -128,8 +132,13 @@ def _build_baseline_trace(
     citations.extend({"title": w.get("title", "Web"), "kind": "web", "url": w.get("url", ""), "snippet": w.get("content", "")[:140]} for w in web_res)
 
     return TelemetryTrace(
-        trace_id=f"tr_base_{arch.lower()}_{uuid.uuid4().hex[:8]}",
+        trace_id=recorder.trace_id if recorder else f"tr_base_{arch.lower()}_{uuid.uuid4().hex[:8]}",
         created_at=datetime.now(timezone.utc).isoformat(),
+        request_id=recorder.request_id if recorder else "",
+        session_id=recorder.session_id if recorder else "",
+        environment=recorder.environment if recorder else (ctx_environment.get() or "local"),
+        run_tag=recorder.run_tag if recorder else ctx_run_tag.get(),
+        router_model=router_model,
         query=query,
         input_mode=InputMode.TEXT,
         policy_mode=PolicyMode.AUTO,
@@ -172,6 +181,7 @@ def _build_baseline_trace(
             reason=f"fixed_baseline:{arch}",
         ),
         calls=calls,
+        spans=recorder.spans() if recorder else [],
         dag_nodes=dag_nodes,
         citations=citations,
         tool_outputs={
@@ -211,6 +221,48 @@ class BaselineRunner:
         self._compare_large_model = compare_large_model
 
     def run(self, query: str, baseline: BaselineName = "FIXED_LARGE_DIRECT") -> BaselineResult:
+        trace_id = f"tr_base_{baseline.lower()}_{uuid.uuid4().hex[:8]}"
+        recorder = RunSpanRecorder(
+            trace_id=trace_id,
+            request_id=ctx_request_id.get() or new_request_id(),
+            session_id=ctx_session_id.get(),
+            environment=ctx_environment.get() or "local",
+            run_tag=ctx_run_tag.get(),
+        )
+        with bind_request_context(
+            request_id=recorder.request_id,
+            trace_id=trace_id,
+            session_id=recorder.session_id,
+            environment=recorder.environment,
+            run_tag=recorder.run_tag,
+            recorder=recorder,
+        ):
+            with trace_span("baseline", baseline, attributes={"baseline": baseline}) as b_sp:
+                res = self._run_inner(query, baseline, recorder)
+                b_sp.set_attributes(
+                    plan=res.plan,
+                    under_sla=res.under_sla,
+                    llm_calls=res.llm_calls,
+                    total_tokens=res.total_tokens,
+                    total_equiv_usd=res.total_equiv_usd,
+                    stop_reason=res.stop_reason,
+                )
+            if res.trace is not None:
+                res.trace.spans = recorder.spans()
+            log_event(
+                "baseline",
+                "run_complete",
+                baseline=baseline,
+                duration_ms=res.wall_ms,
+                under_sla=res.under_sla,
+                llm_calls=res.llm_calls,
+                total_tokens=res.total_tokens,
+                total_equiv_usd=res.total_equiv_usd,
+                stop_reason=res.stop_reason,
+            )
+            return res
+
+    def _run_inner(self, query: str, baseline: BaselineName, recorder: RunSpanRecorder) -> BaselineResult:
         t0 = time.perf_counter()
         calls: list[CallTelemetry] = []
 
@@ -237,6 +289,8 @@ class BaselineRunner:
                 escalated=False,
                 blocked=False,
                 stop_reason="single_large_pass",
+                recorder=recorder,
+                router_model="baseline_skipped",
             )
             return BaselineResult(
                 arch="FIXED_LARGE_DIRECT",
@@ -278,6 +332,8 @@ class BaselineRunner:
                 escalated=False,
                 blocked=False,
                 stop_reason="single_pass",
+                recorder=recorder,
+                router_model="baseline_skipped",
             )
             return BaselineResult(
                 arch="FIXED_SMALL",
@@ -313,6 +369,8 @@ class BaselineRunner:
                 escalated=False,
                 blocked=True,
                 stop_reason="security_block",
+                recorder=recorder,
+                router_model="airgap_blocked",
             )
             return BaselineResult(
                 arch=baseline,
@@ -405,6 +463,8 @@ class BaselineRunner:
                 prefetch=prefetch,
                 web_res=web_res,
                 verdict_pass=verdict_pass,
+                recorder=recorder,
+                router_model=t_cf.model if t_cf.ok else f"{t_cf.model}:fallback",
             )
             return BaselineResult(
                 arch="OLD_SERIAL_KAIRO",
@@ -466,6 +526,8 @@ class BaselineRunner:
             prefetch=prefetch,
             web_res=web_res,
             verdict_pass=(verdict == "PASS"),
+            recorder=recorder,
+            router_model="baseline_skipped",
         )
         return BaselineResult(
             arch="FIXED_LARGE_SERIAL",

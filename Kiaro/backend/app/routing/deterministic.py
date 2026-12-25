@@ -1,10 +1,12 @@
 """Deterministic (<0.2 ms) safety veto and Mode 3 Voice+Video vision gate."""
 from __future__ import annotations
 
+import logging
 import re
 from typing import Literal
 
 from app.contracts import STTTelemetry
+from app.telemetry.logging import log_event
 
 VisionGateVerdict = Literal["CLEARLY_NO_VISION", "CLEARLY_NEEDS_VISION", "AMBIGUOUS"]
 
@@ -62,38 +64,62 @@ _SUBTLE_DEICTIC_RE = re.compile(
 def check_simple_safety_veto(text: str, stt: STTTelemetry | None = None) -> str | None:
     """Return veto reason string if query must NOT skip Clef, else None."""
     clean = re.sub(r"\s+", " ", text).strip()
+    reason: str | None = None
     if not clean:
-        return "empty_query"
-    if stt is not None and (stt.no_speech_prob >= 0.30 or stt.avg_logprob < -0.40):
-        return f"stt_low_confidence(lp={stt.avg_logprob},nsp={stt.no_speech_prob})"
-    if len(clean) > 120 or len(clean.split()) > 18:
-        return "length_outside_fastpath"
-    if _STRUCTURAL_RE.search(text):
-        return "structural_disqualifier"
-    if _MATH_SYMBOL_RE.search(clean) or _MATH_WORD_RE.search(clean):
-        return "blocked_math_or_numeric"
-    if _HIGH_RISK_RE.search(clean):
-        return "blocked_high_risk"
-    if _VISUAL_DEICTIC_RE.search(clean):
-        return "blocked_visual_or_deictic"
-    if _KB_PERSONAL_RE.search(clean):
-        return "blocked_kb_or_personal"
-    return None
+        reason = "empty_query"
+    elif stt is not None and (stt.no_speech_prob >= 0.30 or stt.avg_logprob < -0.40):
+        reason = f"stt_low_confidence(lp={stt.avg_logprob},nsp={stt.no_speech_prob})"
+    elif len(clean) > 120 or len(clean.split()) > 18:
+        reason = "length_outside_fastpath"
+    elif _STRUCTURAL_RE.search(text):
+        reason = "structural_disqualifier"
+    elif _MATH_SYMBOL_RE.search(clean) or _MATH_WORD_RE.search(clean):
+        reason = "blocked_math_or_numeric"
+    elif _HIGH_RISK_RE.search(clean):
+        reason = "blocked_high_risk"
+    elif _VISUAL_DEICTIC_RE.search(clean):
+        reason = "blocked_visual_or_deictic"
+    elif _KB_PERSONAL_RE.search(clean):
+        reason = "blocked_kb_or_personal"
+
+    log_event(
+        "routing.deterministic",
+        "safety_veto",
+        level=logging.INFO if reason else logging.DEBUG,
+        vetoed=reason is not None,
+        veto_reason=reason or "",
+        query_len=len(clean),
+    )
+    return reason
 
 
 def check_mode3_vision_gate(text: str, stt: STTTelemetry | None = None) -> tuple[VisionGateVerdict, str]:
     """Tri-state deterministic vision gate for VOICE_VIDEO mode."""
     clean = re.sub(r"\s+", " ", text).strip()
+    verdict: VisionGateVerdict
+    reason: str
     if not clean:
-        return "AMBIGUOUS", "empty_text"
-    if stt is not None and (stt.no_speech_prob >= 0.30 or stt.avg_logprob < -0.40):
-        return "AMBIGUOUS", "low_stt_confidence"
-    if _EXPLICIT_VISUAL_RE.search(clean):
-        return "CLEARLY_NEEDS_VISION", "explicit_visual_phrase"
-    if _SUBTLE_DEICTIC_RE.search(clean):
-        return "AMBIGUOUS", "contains_deictic_or_visual_cue"
-    if check_simple_safety_veto(clean, stt=stt) is None:
-        return "CLEARLY_NO_VISION", "safe_nonvisual_text"
-    if _MATH_SYMBOL_RE.search(clean) or re.match(r"^(what\s+time\s+is\s+it|what\s+is\s+today'?s\s+date|convert\s+\d)", clean, re.IGNORECASE):
-        return "CLEARLY_NO_VISION", "self_contained_nonvisual_tool_query"
-    return "AMBIGUOUS", "default_to_unified_clef"
+        verdict, reason = "AMBIGUOUS", "empty_text"
+    elif stt is not None and (stt.no_speech_prob >= 0.30 or stt.avg_logprob < -0.40):
+        verdict, reason = "AMBIGUOUS", "low_stt_confidence"
+    elif _EXPLICIT_VISUAL_RE.search(clean):
+        verdict, reason = "CLEARLY_NEEDS_VISION", "explicit_visual_phrase"
+    elif _SUBTLE_DEICTIC_RE.search(clean):
+        verdict, reason = "AMBIGUOUS", "contains_deictic_or_visual_cue"
+    elif check_simple_safety_veto(clean, stt=stt) is None:
+        verdict, reason = "CLEARLY_NO_VISION", "safe_nonvisual_text"
+    elif _MATH_SYMBOL_RE.search(clean) or re.match(
+        r"^(what\s+time\s+is\s+it|what\s+is\s+today'?s\s+date|convert\s+\d)", clean, re.IGNORECASE
+    ):
+        verdict, reason = "CLEARLY_NO_VISION", "self_contained_nonvisual_tool_query"
+    else:
+        verdict, reason = "AMBIGUOUS", "default_to_unified_clef"
+
+    log_event(
+        "routing.deterministic",
+        "mode3_vision_gate",
+        level=logging.DEBUG,
+        verdict=verdict,
+        reason=reason,
+    )
+    return verdict, reason

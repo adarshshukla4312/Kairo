@@ -5,6 +5,7 @@ import re
 from typing import Any
 
 from app.contracts import ClaimReconciliation
+from app.telemetry.tracing import trace_span
 
 _WARN_TERMS = (
     "call 911",
@@ -97,6 +98,23 @@ def reconcile_cross_family(
     prefetch: dict[str, Any],
 ) -> ClaimReconciliation:
     """Compare Stream A's response against Stream B's independent JSON audit in <2 ms."""
+    with trace_span("reconciler", "reconcile_cross_family") as sp:
+        rec = _reconcile_inner(ans_a, audit_b, prefetch)
+        sp.set_attributes(
+            agreed=rec.agreed,
+            score=rec.score,
+            note=rec.note,
+            stance_a=rec.stance_a,
+            stance_b=rec.stance_b,
+        )
+        return rec
+
+
+def _reconcile_inner(
+    ans_a: str,
+    audit_b: dict[str, Any],
+    prefetch: dict[str, Any],
+) -> ClaimReconciliation:
     stance_a = infer_stance(ans_a)
     if not audit_b or "stance" not in audit_b:
         return ClaimReconciliation(agreed=True, score=0.72, note="audit_parse_fallback", stance_a=stance_a, stance_b="ANSWER")

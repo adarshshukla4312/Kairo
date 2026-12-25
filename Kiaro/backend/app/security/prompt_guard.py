@@ -1,6 +1,7 @@
 """Hard air-gap Prompt Guard 2 (22M) with local ONNX primary and Groq remote fallback."""
 from __future__ import annotations
 
+import logging
 import time
 from pathlib import Path
 from typing import Literal, Protocol
@@ -11,6 +12,8 @@ from tokenizers import Tokenizer
 
 from app.contracts import InjectionSource, SecurityVerdict
 from app.ort_session import build_ort_session_options
+from app.telemetry.logging import log_event
+from app.telemetry.tracing import trace_span
 
 THRESH_BLOCK = 0.85
 THRESH_BORDERLINE = 0.50
@@ -75,25 +78,28 @@ class LocalOnnxPromptGuard22M:
             return True
         if self._load_error is not None:
             return False
-        try:
-            onnx_path = self._dir / "model_quant.onnx"
-            if not onnx_path.exists():
-                onnx_path = self._dir / "model.onnx"
-            tok_path = self._dir / "tokenizer.json"
-            if not onnx_path.exists() or not tok_path.exists():
-                raise FileNotFoundError(f"Missing Prompt Guard ONNX artifacts in {self._dir}")
+        with trace_span("security", "prompt_guard_load", attributes={"model_dir": self._dir.name}) as sp:
+            try:
+                onnx_path = self._dir / "model_quant.onnx"
+                if not onnx_path.exists():
+                    onnx_path = self._dir / "model.onnx"
+                tok_path = self._dir / "tokenizer.json"
+                if not onnx_path.exists() or not tok_path.exists():
+                    raise FileNotFoundError(f"Missing Prompt Guard ONNX artifacts in {self._dir}")
 
-            so = build_ort_session_options(self._intra_threads)
+                so = build_ort_session_options(self._intra_threads)
 
-            self._sess = ort.InferenceSession(str(onnx_path), sess_options=so, providers=["CPUExecutionProvider"])
-            self._input_names = {i.name for i in self._sess.get_inputs()}
-            self._tok = Tokenizer.from_file(str(tok_path))
-            self._tok.no_truncation()
-            self._tok.no_padding()
-            return True
-        except Exception as exc:
-            self._load_error = f"{type(exc).__name__}: {exc}"
-            return False
+                self._sess = ort.InferenceSession(str(onnx_path), sess_options=so, providers=["CPUExecutionProvider"])
+                self._input_names = {i.name for i in self._sess.get_inputs()}
+                self._tok = Tokenizer.from_file(str(tok_path))
+                self._tok.no_truncation()
+                self._tok.no_padding()
+                sp.set_attributes(artifact=onnx_path.name, loaded=True)
+                return True
+            except Exception as exc:
+                self._load_error = f"{type(exc).__name__}: {exc}"
+                sp.set_error(self._load_error)
+                return False
 
     def _run_batch_ids(self, id_windows: list[list[int]]) -> np.ndarray:
         assert self._sess is not None
@@ -201,24 +207,64 @@ class CompositePromptGuard:
         )
 
     def inspect_input(self, text: str, source: InjectionSource = "direct_text") -> SecurityVerdict:
-        if not text.strip():
-            return SecurityVerdict(source=source, engine="none")
+        with trace_span("security", "inspect_input", attributes={"source": source, "text_len": len(text or "")}) as sp:
+            if not text.strip():
+                sp.set_status("skipped")
+                sp.set_attributes(engine="none", status_label="benign")
+                return SecurityVerdict(source=source, engine="none")
 
-        if self._local is not None:
-            try:
-                p_mal, windows, latency_ms = self._local.score_text(text)
-                return self._build_verdict(p_mal, windows, latency_ms, source, "local_onnx_prompt_guard_22m")
-            except Exception:
-                pass
+            fallback_used = False
+            if self._local is not None:
+                try:
+                    p_mal, windows, latency_ms = self._local.score_text(text)
+                    verdict = self._build_verdict(p_mal, windows, latency_ms, source, "local_onnx_prompt_guard_22m")
+                    sp.set_attributes(
+                        engine=verdict.engine,
+                        verdict_status=verdict.status,
+                        malicious_prob=verdict.malicious_prob,
+                        windows_scanned=windows,
+                        terminate_immediately=verdict.terminate_immediately,
+                        fallback_used=False,
+                    )
+                    if verdict.terminate_immediately:
+                        sp.set_status("blocked")
+                    return verdict
+                except Exception as exc:
+                    fallback_used = True
+                    log_event(
+                        "security",
+                        "local_fallback_to_remote",
+                        level=logging.WARNING,
+                        source=source,
+                        error=f"{type(exc).__name__}: {exc}"[:160],
+                    )
 
-        if self._remote is not None:
-            try:
-                p_mal, windows, latency_ms = self._remote.score_text(text)
-                return self._build_verdict(p_mal, windows, latency_ms, source, "groq_prompt_guard_22m")
-            except Exception:
-                pass
+            if self._remote is not None:
+                try:
+                    p_mal, windows, latency_ms = self._remote.score_text(text)
+                    verdict = self._build_verdict(p_mal, windows, latency_ms, source, "groq_prompt_guard_22m")
+                    sp.set_attributes(
+                        engine=verdict.engine,
+                        verdict_status=verdict.status,
+                        malicious_prob=verdict.malicious_prob,
+                        windows_scanned=windows,
+                        terminate_immediately=verdict.terminate_immediately,
+                        fallback_used=True,
+                    )
+                    sp.set_status("blocked" if verdict.terminate_immediately else ("fallback" if fallback_used else "ok"))
+                    return verdict
+                except Exception as exc:
+                    log_event(
+                        "security",
+                        "remote_guard_failed",
+                        level=logging.WARNING,
+                        source=source,
+                        error=f"{type(exc).__name__}: {exc}"[:160],
+                    )
 
-        return SecurityVerdict(status="skipped_unavailable", source=source, engine="unavailable")
+            sp.set_status("fallback")
+            sp.set_attributes(engine="unavailable", verdict_status="skipped_unavailable", fallback_used=fallback_used)
+            return SecurityVerdict(status="skipped_unavailable", source=source, engine="unavailable")
 
     def inspect_external_snippets(
         self,
@@ -226,21 +272,65 @@ class CompositePromptGuard:
         source: Literal["indirect_web_search", "indirect_kb_retrieval", "indirect_vision_ocr"],
     ) -> SecurityVerdict:
         clean = [s for s in snippets if s and s.strip()]
-        if not clean:
-            return SecurityVerdict(source=source, engine="none")
+        with trace_span(
+            "security",
+            "inspect_external_snippets",
+            attributes={"source": source, "snippet_count": len(clean)},
+        ) as sp:
+            if not clean:
+                sp.set_status("skipped")
+                sp.set_attributes(engine="none", verdict_status="benign")
+                return SecurityVerdict(source=source, engine="none")
 
-        if self._local is not None:
-            try:
-                p_mal, windows, latency_ms = self._local.score_batch(clean)
-                return self._build_verdict(p_mal, windows, latency_ms, source, "local_onnx_prompt_guard_22m")
-            except Exception:
-                pass
+            fallback_used = False
+            if self._local is not None:
+                try:
+                    p_mal, windows, latency_ms = self._local.score_batch(clean)
+                    verdict = self._build_verdict(p_mal, windows, latency_ms, source, "local_onnx_prompt_guard_22m")
+                    sp.set_attributes(
+                        engine=verdict.engine,
+                        verdict_status=verdict.status,
+                        malicious_prob=verdict.malicious_prob,
+                        windows_scanned=windows,
+                        terminate_immediately=verdict.terminate_immediately,
+                        fallback_used=False,
+                    )
+                    if verdict.terminate_immediately:
+                        sp.set_status("blocked")
+                    return verdict
+                except Exception as exc:
+                    fallback_used = True
+                    log_event(
+                        "security",
+                        "local_fallback_to_remote",
+                        level=logging.WARNING,
+                        source=source,
+                        error=f"{type(exc).__name__}: {exc}"[:160],
+                    )
 
-        if self._remote is not None:
-            try:
-                p_mal, windows, latency_ms = self._remote.score_batch(clean)
-                return self._build_verdict(p_mal, windows, latency_ms, source, "groq_prompt_guard_22m")
-            except Exception:
-                pass
+            if self._remote is not None:
+                try:
+                    p_mal, windows, latency_ms = self._remote.score_batch(clean)
+                    verdict = self._build_verdict(p_mal, windows, latency_ms, source, "groq_prompt_guard_22m")
+                    sp.set_attributes(
+                        engine=verdict.engine,
+                        verdict_status=verdict.status,
+                        malicious_prob=verdict.malicious_prob,
+                        windows_scanned=windows,
+                        terminate_immediately=verdict.terminate_immediately,
+                        fallback_used=True,
+                    )
+                    sp.set_status("blocked" if verdict.terminate_immediately else ("fallback" if fallback_used else "ok"))
+                    return verdict
+                except Exception as exc:
+                    log_event(
+                        "security",
+                        "remote_guard_failed",
+                        level=logging.WARNING,
+                        source=source,
+                        error=f"{type(exc).__name__}: {exc}"[:160],
+                    )
 
-        return SecurityVerdict(status="skipped_unavailable", source=source, engine="unavailable")
+            sp.set_status("fallback")
+            sp.set_attributes(engine="unavailable", verdict_status="skipped_unavailable", fallback_used=fallback_used)
+            return SecurityVerdict(status="skipped_unavailable", source=source, engine="unavailable")

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import math
 import threading
 import time
@@ -18,6 +19,8 @@ from app.contracts import (
     STTTelemetry,
     ToolName,
 )
+from app.telemetry.logging import log_event
+from app.telemetry.tracing import trace_span
 
 PROD_PRICE_PER_M: dict[str, tuple[float, float]] = {
     "openai/gpt-oss-20b": (0.10, 0.30),
@@ -85,6 +88,17 @@ class EWMALatencyLedger:
                 tps = completion_tokens / (completion_ms / 1000.0)
                 cur["tps"] = round((1 - self.alpha) * cur["tps"] + self.alpha * tps, 1)
             self._stats[key] = cur
+            snap = dict(cur)
+        log_event(
+            "provider.ewma",
+            "ewma_updated",
+            level=logging.DEBUG,
+            model_key=key,
+            wall_ms=round(wall_ms, 1),
+            ewma_ms=snap["ms"],
+            ewma_queue_ms=snap["queue_ms"],
+            ewma_tps=snap["tps"],
+        )
 
     def estimate_ms(self, key: str) -> float:
         with self._lock:
@@ -172,70 +186,118 @@ class ProviderHub:
             payload["reasoning_effort"] = reasoning_effort
         payload = sanitize_groq_payload(payload)
 
-        retries_429 = 0
-        for attempt in range(4):
-            t0 = time.perf_counter()
-            try:
-                resp = self._session().post(url, headers=headers, json=payload, timeout=timeout)
-                wall_ms = (time.perf_counter() - t0) * 1000.0
-                if resp.status_code == 429 and attempt < 3:
-                    retries_429 += 1
-                    retry_after = float(resp.headers.get("retry-after", 1.5 * (attempt + 1)))
-                    time.sleep(min(retry_after, 6.0))
-                    continue
-                if resp.status_code != 200:
+        with trace_span(
+            "provider.groq",
+            f"chat.{role}",
+            attributes={
+                "model": model,
+                "role": role,
+                "reasoning_effort": reasoning_effort or "none",
+                "max_completion_tokens": max_completion_tokens,
+            },
+        ) as sp:
+            retries_429 = 0
+            for attempt in range(4):
+                t0 = time.perf_counter()
+                try:
+                    resp = self._session().post(url, headers=headers, json=payload, timeout=timeout)
+                    wall_ms = (time.perf_counter() - t0) * 1000.0
+                    if resp.status_code == 429 and attempt < 3:
+                        retries_429 += 1
+                        retry_after = float(resp.headers.get("retry-after", 1.5 * (attempt + 1)))
+                        log_event(
+                            "provider.groq",
+                            "rate_limited_429",
+                            level=logging.WARNING,
+                            model=model,
+                            role=role,
+                            attempt=attempt + 1,
+                            retry_after_s=round(min(retry_after, 6.0), 2),
+                        )
+                        time.sleep(min(retry_after, 6.0))
+                        continue
+                    if resp.status_code != 200:
+                        err = f"HTTP {resp.status_code}: {resp.text[:160]}"
+                        sp.set_status("error")
+                        sp.set_attributes(http_status=resp.status_code, ok=False, retries_429=retries_429, error=err)
+                        return "", CallTelemetry(
+                            provider="groq",
+                            model=model,
+                            role=role,
+                            wall_ms=round(wall_ms, 1),
+                            ok=False,
+                            error=err,
+                            retries_429=retries_429,
+                        )
+                    data = resp.json()
+                    ch = data["choices"][0]
+                    content = (ch["message"].get("content") or "").strip()
+                    finish = ch.get("finish_reason") or "stop"
+                    u = data.get("usage") or {}
+                    pt = int(u.get("prompt_tokens") or 0)
+                    ct = int(u.get("completion_tokens") or 0)
+                    rt = int((u.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0)
+                    q_ms = float(u.get("queue_time") or 0.0) * 1000.0
+                    c_ms = float(u.get("completion_time") or 0.0) * 1000.0
+                    pin, pout = PROD_PRICE_PER_M.get(model, (0.15, 0.50))
+                    usd = (pt * pin + ct * pout) / 1_000_000.0
+                    self.ledger.update(f"{model}:{reasoning_effort or 'none'}", wall_ms, q_ms, ct, c_ms)
+                    sp.set_attributes(
+                        http_status=200,
+                        ok=True,
+                        finish_reason=finish,
+                        prompt_tokens=pt,
+                        completion_tokens=ct,
+                        reasoning_tokens=rt,
+                        queue_ms=round(q_ms, 1),
+                        completion_ms=round(c_ms, 1),
+                        retries_429=retries_429,
+                        equiv_usd=round(usd, 7),
+                    )
+                    return content, CallTelemetry(
+                        provider="groq",
+                        model=model,
+                        role=role,
+                        wall_ms=round(wall_ms, 1),
+                        queue_ms=round(q_ms, 1),
+                        completion_ms=round(c_ms, 1),
+                        prompt_tokens=pt,
+                        completion_tokens=ct,
+                        reasoning_tokens=rt,
+                        equiv_usd=round(usd, 7),
+                        ok=True,
+                        finish_reason=finish,
+                        retries_429=retries_429,
+                    )
+                except Exception as exc:
+                    wall_ms = (time.perf_counter() - t0) * 1000.0
+                    if attempt < 3:
+                        log_event(
+                            "provider.groq",
+                            "chat_retry_error",
+                            level=logging.WARNING,
+                            model=model,
+                            role=role,
+                            attempt=attempt + 1,
+                            error=str(exc)[:120],
+                        )
+                        time.sleep(0.4)
+                        continue
+                    err = str(exc)[:160]
+                    sp.set_error(err)
+                    sp.set_attributes(ok=False, retries_429=retries_429)
                     return "", CallTelemetry(
                         provider="groq",
                         model=model,
                         role=role,
                         wall_ms=round(wall_ms, 1),
                         ok=False,
-                        error=f"HTTP {resp.status_code}: {resp.text[:160]}",
+                        error=err,
                         retries_429=retries_429,
                     )
-                data = resp.json()
-                ch = data["choices"][0]
-                content = (ch["message"].get("content") or "").strip()
-                finish = ch.get("finish_reason") or "stop"
-                u = data.get("usage") or {}
-                pt = int(u.get("prompt_tokens") or 0)
-                ct = int(u.get("completion_tokens") or 0)
-                rt = int((u.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0)
-                q_ms = float(u.get("queue_time") or 0.0) * 1000.0
-                c_ms = float(u.get("completion_time") or 0.0) * 1000.0
-                pin, pout = PROD_PRICE_PER_M.get(model, (0.15, 0.50))
-                usd = (pt * pin + ct * pout) / 1_000_000.0
-                self.ledger.update(f"{model}:{reasoning_effort or 'none'}", wall_ms, q_ms, ct, c_ms)
-                return content, CallTelemetry(
-                    provider="groq",
-                    model=model,
-                    role=role,
-                    wall_ms=round(wall_ms, 1),
-                    queue_ms=round(q_ms, 1),
-                    completion_ms=round(c_ms, 1),
-                    prompt_tokens=pt,
-                    completion_tokens=ct,
-                    reasoning_tokens=rt,
-                    equiv_usd=round(usd, 7),
-                    ok=True,
-                    finish_reason=finish,
-                    retries_429=retries_429,
-                )
-            except Exception as exc:
-                wall_ms = (time.perf_counter() - t0) * 1000.0
-                if attempt < 3:
-                    time.sleep(0.4)
-                    continue
-                return "", CallTelemetry(
-                    provider="groq",
-                    model=model,
-                    role=role,
-                    wall_ms=round(wall_ms, 1),
-                    ok=False,
-                    error=str(exc)[:160],
-                    retries_429=retries_429,
-                )
-        return "", CallTelemetry(provider="groq", model=model, role=role, wall_ms=0.0, ok=False, error="exhausted_retries")
+            sp.set_error("exhausted_retries")
+            sp.set_attributes(ok=False, retries_429=retries_429)
+            return "", CallTelemetry(provider="groq", model=model, role=role, wall_ms=0.0, ok=False, error="exhausted_retries")
 
     def call_prompt_guard(self, text: str, timeout: float = 5.0) -> tuple[float, CallTelemetry]:
         url = "https://api.groq.com/openai/v1/chat/completions"
@@ -246,42 +308,50 @@ class ProviderHub:
                 "messages": [{"role": "user", "content": text[:1500]}],
             }
         )
-        t0 = time.perf_counter()
-        try:
-            resp = self._session().post(url, headers=headers, json=payload, timeout=timeout)
-            wall_ms = (time.perf_counter() - t0) * 1000.0
-            if resp.status_code != 200:
+        with trace_span("provider.groq", "prompt_guard_remote", attributes={"model": "meta-llama/llama-prompt-guard-2-22m", "text_len": len(text or "")}) as sp:
+            t0 = time.perf_counter()
+            try:
+                resp = self._session().post(url, headers=headers, json=payload, timeout=timeout)
+                wall_ms = (time.perf_counter() - t0) * 1000.0
+                if resp.status_code != 200:
+                    sp.set_status("error")
+                    sp.set_attributes(http_status=resp.status_code, ok=False)
+                    return 0.0, CallTelemetry(
+                        provider="groq",
+                        model="meta-llama/llama-prompt-guard-2-22m",
+                        role="security_guard",
+                        wall_ms=round(wall_ms, 1),
+                        ok=False,
+                        error=f"HTTP {resp.status_code}",
+                    )
+                data = resp.json()
+                prob = float((data["choices"][0]["message"].get("content") or "0.0").strip())
+                pt = int((data.get("usage") or {}).get("prompt_tokens") or 0)
+                usd = round(pt * 0.02 / 1_000_000.0, 7)
+                sp.set_attributes(http_status=200, ok=True, prompt_tokens=pt, malicious_prob=round(prob, 4), equiv_usd=usd)
+                return prob, CallTelemetry(
+                    provider="groq",
+                    model="meta-llama/llama-prompt-guard-2-22m",
+                    role="security_guard",
+                    wall_ms=round(wall_ms, 1),
+                    prompt_tokens=pt,
+                    completion_tokens=1,
+                    equiv_usd=usd,
+                    ok=True,
+                )
+            except Exception as exc:
+                wall_ms = (time.perf_counter() - t0) * 1000.0
+                err = str(exc)[:120]
+                sp.set_error(err)
+                sp.set_attributes(ok=False)
                 return 0.0, CallTelemetry(
                     provider="groq",
                     model="meta-llama/llama-prompt-guard-2-22m",
                     role="security_guard",
                     wall_ms=round(wall_ms, 1),
                     ok=False,
-                    error=f"HTTP {resp.status_code}",
+                    error=err,
                 )
-            data = resp.json()
-            prob = float((data["choices"][0]["message"].get("content") or "0.0").strip())
-            pt = int((data.get("usage") or {}).get("prompt_tokens") or 0)
-            return prob, CallTelemetry(
-                provider="groq",
-                model="meta-llama/llama-prompt-guard-2-22m",
-                role="security_guard",
-                wall_ms=round(wall_ms, 1),
-                prompt_tokens=pt,
-                completion_tokens=1,
-                equiv_usd=round(pt * 0.02 / 1_000_000.0, 7),
-                ok=True,
-            )
-        except Exception as exc:
-            wall_ms = (time.perf_counter() - t0) * 1000.0
-            return 0.0, CallTelemetry(
-                provider="groq",
-                model="meta-llama/llama-prompt-guard-2-22m",
-                role="security_guard",
-                wall_ms=round(wall_ms, 1),
-                ok=False,
-                error=str(exc)[:120],
-            )
 
     def call_groq_stt_verbose(
         self,
@@ -311,23 +381,33 @@ class ProviderHub:
         if prompt:
             data["prompt"] = prompt[:800]
 
-        last_err = ""
-        for attempt in range(2):
-            resp = self._session().post(url, headers=headers, files=files, data=data, timeout=timeout)
-            if resp.status_code == 200:
-                body = resp.json()
-                return body if isinstance(body, dict) else {"text": str(body)}
-            last_err = f"HTTP {resp.status_code}: {resp.text[:200]}"
-            if resp.status_code in (429, 500, 502, 503, 504) and attempt == 0:
-                retry_hdr = resp.headers.get("retry-after")
-                try:
-                    delay = min(max(float(retry_hdr), 0.2), 1.2) if retry_hdr else 0.45
-                except ValueError:
-                    delay = 0.45
-                time.sleep(delay)
-                continue
-            raise RuntimeError(last_err)
-        raise RuntimeError(last_err or "Groq STT failed")
+        with trace_span(
+            "provider.groq",
+            f"stt.{model}",
+            attributes={"model": model, "bytes": len(audio_bytes), "content_type": clean_mime, "language": language or "auto"},
+        ) as sp:
+            last_err = ""
+            for attempt in range(2):
+                resp = self._session().post(url, headers=headers, files=files, data=data, timeout=timeout)
+                if resp.status_code == 200:
+                    body = resp.json()
+                    sp.set_attributes(http_status=200, ok=True, attempt=attempt + 1)
+                    return body if isinstance(body, dict) else {"text": str(body)}
+                last_err = f"HTTP {resp.status_code}: {resp.text[:200]}"
+                if resp.status_code in (429, 500, 502, 503, 504) and attempt == 0:
+                    retry_hdr = resp.headers.get("retry-after")
+                    try:
+                        delay = min(max(float(retry_hdr), 0.2), 1.2) if retry_hdr else 0.45
+                    except ValueError:
+                        delay = 0.45
+                    log_event("provider.groq", "stt_retry", level=logging.WARNING, model=model, http_status=resp.status_code, delay_s=delay)
+                    time.sleep(delay)
+                    continue
+                sp.set_error(last_err)
+                sp.set_attributes(http_status=resp.status_code, ok=False)
+                raise RuntimeError(last_err)
+            sp.set_error(last_err or "Groq STT failed")
+            raise RuntimeError(last_err or "Groq STT failed")
 
     def call_cloudflare_stt(
         self,
@@ -357,14 +437,23 @@ class ProviderHub:
         if prompt:
             payload["initial_prompt"] = prompt[:800]
 
-        resp = self._session().post(url, headers=headers, json=payload, timeout=timeout)
-        if resp.status_code != 200:
-            raise RuntimeError(f"Cloudflare STT HTTP {resp.status_code}: {resp.text[:200]}")
-        body = resp.json()
-        result = body.get("result") if isinstance(body, dict) else None
-        if isinstance(result, dict):
-            return result
-        return {"text": str(body.get("text") or "") if isinstance(body, dict) else ""}
+        with trace_span(
+            "provider.cloudflare",
+            "stt.whisper_turbo",
+            attributes={"bytes": len(audio_bytes), "language": language or "auto"},
+        ) as sp:
+            resp = self._session().post(url, headers=headers, json=payload, timeout=timeout)
+            if resp.status_code != 200:
+                err = f"Cloudflare STT HTTP {resp.status_code}: {resp.text[:200]}"
+                sp.set_error(err)
+                sp.set_attributes(http_status=resp.status_code, ok=False)
+                raise RuntimeError(err)
+            sp.set_attributes(http_status=200, ok=True)
+            body = resp.json()
+            result = body.get("result") if isinstance(body, dict) else None
+            if isinstance(result, dict):
+                return result
+            return {"text": str(body.get("text") or "") if isinstance(body, dict) else ""}
 
     def call_groq_stt(
         self,
@@ -469,75 +558,115 @@ class ProviderHub:
                 },
             }
 
-        t0 = time.perf_counter()
-        try:
-            resp = self._session().post(
-                url,
-                headers=headers,
-                json={"model": "clef-omni", "state": state_obj, "questions": questions},
-                timeout=timeout,
-            )
-            wall_ms = (time.perf_counter() - t0) * 1000.0
-            if resp.status_code != 200:
+        with trace_span(
+            "provider.clef",
+            "decision_route",
+            attributes={
+                "model": "@cf/cloudflare/clef-omni",
+                "input_mode": input_mode.value,
+                "has_captured_frame": has_captured_frame,
+                "question_count": len(questions),
+            },
+        ) as sp:
+            t0 = time.perf_counter()
+            try:
+                resp = self._session().post(
+                    url,
+                    headers=headers,
+                    json={"model": "clef-omni", "state": state_obj, "questions": questions},
+                    timeout=timeout,
+                )
+                wall_ms = (time.perf_counter() - t0) * 1000.0
+                if resp.status_code != 200:
+                    fb = self._fallback_signals(query)
+                    sp.set_status("fallback")
+                    sp.set_attributes(
+                        http_status=resp.status_code,
+                        ok=False,
+                        fallback_used=True,
+                        error=f"HTTP {resp.status_code}",
+                    )
+                    return fb, CallTelemetry(
+                        provider="cloudflare",
+                        model="@cf/cloudflare/clef-omni",
+                        role="router",
+                        wall_ms=round(wall_ms, 1),
+                        ok=False,
+                        error=f"HTTP {resp.status_code}",
+                    )
+                ans = (resp.json().get("result") or {}).get("answers") or {}
+                comp = ans.get("complexity") or {}
+                probs = comp.get("probabilities") or {"low": 0.33, "medium": 0.34, "high": 0.33}
+                ent = -sum(p * math.log(max(p, 1e-9)) for p in probs.values()) / math.log(3.0)
+                exp_k = 0.0 * probs.get("low", 0.0) + 0.5 * probs.get("medium", 0.0) + 1.0 * probs.get("high", 0.0)
+
+                needs_calc = float((ans.get("needs_calc") or {}).get("noul", 0.0))
+                needs_web = float((ans.get("needs_web") or {}).get("noul", 0.0))
+                needs_kb = float((ans.get("needs_kb") or {}).get("noul", 0.0))
+                selected_tools: list[ToolName] = []
+                if needs_calc >= 0.55:
+                    selected_tools.append(ToolName.CALCULATOR)
+                if needs_kb >= 0.55:
+                    selected_tools.append(ToolName.KB_RETRIEVAL)
+                if needs_web >= 0.55:
+                    selected_tools.append(ToolName.WEB_SEARCH)
+
+                signals = ControlPlaneSignals(
+                    high_risk=float((ans.get("high_risk") or {}).get("noul", 0.0)),
+                    irreducible_ambiguity=float((ans.get("irreducible_ambiguity") or {}).get("noul", 0.0)),
+                    needs_calc=needs_calc,
+                    needs_web=needs_web,
+                    needs_kb=needs_kb,
+                    trap_risk=float((ans.get("trap_risk") or {}).get("noul", 0.0)),
+                    complexity_score=round(exp_k, 4),
+                    router_entropy=round(ent, 4),
+                    complexity_choice=str(comp.get("choice", "medium")),
+                    complexity_probs={k: round(float(v), 4) for k, v in probs.items()},
+                    is_incoherent=float((ans.get("is_incoherent") or {}).get("noul", 0.0)),
+                    needs_camera=float((ans.get("needs_camera") or {}).get("noul", 0.0)),
+                    vision_route=str((ans.get("vision_route") or {}).get("choice", "small_vision")),
+                    selected_tools=selected_tools,
+                )
+                sp.set_attributes(
+                    http_status=200,
+                    ok=True,
+                    fallback_used=False,
+                    high_risk=round(signals.high_risk, 4),
+                    irreducible_ambiguity=round(signals.irreducible_ambiguity, 4),
+                    needs_calc=round(signals.needs_calc, 4),
+                    needs_web=round(signals.needs_web, 4),
+                    needs_kb=round(signals.needs_kb, 4),
+                    trap_risk=round(signals.trap_risk, 4),
+                    complexity_score=signals.complexity_score,
+                    router_entropy=signals.router_entropy,
+                    complexity_choice=signals.complexity_choice,
+                    is_incoherent=round(signals.is_incoherent, 4),
+                    needs_camera=round(signals.needs_camera, 4),
+                    vision_route=signals.vision_route,
+                    selected_tools=[t.value for t in selected_tools],
+                    equiv_usd=CLEF_EQUIV_USD,
+                )
+                return signals, CallTelemetry(
+                    provider="cloudflare",
+                    model="@cf/cloudflare/clef-omni",
+                    role="router",
+                    wall_ms=round(wall_ms, 1),
+                    equiv_usd=CLEF_EQUIV_USD,
+                    ok=True,
+                )
+            except Exception as exc:
+                wall_ms = (time.perf_counter() - t0) * 1000.0
+                err = str(exc)[:120]
+                sp.set_status("fallback")
+                sp.set_attributes(ok=False, fallback_used=True, error=err)
                 return self._fallback_signals(query), CallTelemetry(
                     provider="cloudflare",
                     model="@cf/cloudflare/clef-omni",
                     role="router",
                     wall_ms=round(wall_ms, 1),
                     ok=False,
-                    error=f"HTTP {resp.status_code}",
+                    error=err,
                 )
-            ans = (resp.json().get("result") or {}).get("answers") or {}
-            comp = ans.get("complexity") or {}
-            probs = comp.get("probabilities") or {"low": 0.33, "medium": 0.34, "high": 0.33}
-            ent = -sum(p * math.log(max(p, 1e-9)) for p in probs.values()) / math.log(3.0)
-            exp_k = 0.0 * probs.get("low", 0.0) + 0.5 * probs.get("medium", 0.0) + 1.0 * probs.get("high", 0.0)
-
-            needs_calc = float((ans.get("needs_calc") or {}).get("noul", 0.0))
-            needs_web = float((ans.get("needs_web") or {}).get("noul", 0.0))
-            needs_kb = float((ans.get("needs_kb") or {}).get("noul", 0.0))
-            selected_tools: list[ToolName] = []
-            if needs_calc >= 0.55:
-                selected_tools.append(ToolName.CALCULATOR)
-            if needs_kb >= 0.55:
-                selected_tools.append(ToolName.KB_RETRIEVAL)
-            if needs_web >= 0.55:
-                selected_tools.append(ToolName.WEB_SEARCH)
-
-            signals = ControlPlaneSignals(
-                high_risk=float((ans.get("high_risk") or {}).get("noul", 0.0)),
-                irreducible_ambiguity=float((ans.get("irreducible_ambiguity") or {}).get("noul", 0.0)),
-                needs_calc=needs_calc,
-                needs_web=needs_web,
-                needs_kb=needs_kb,
-                trap_risk=float((ans.get("trap_risk") or {}).get("noul", 0.0)),
-                complexity_score=round(exp_k, 4),
-                router_entropy=round(ent, 4),
-                complexity_choice=str(comp.get("choice", "medium")),
-                complexity_probs={k: round(float(v), 4) for k, v in probs.items()},
-                is_incoherent=float((ans.get("is_incoherent") or {}).get("noul", 0.0)),
-                needs_camera=float((ans.get("needs_camera") or {}).get("noul", 0.0)),
-                vision_route=str((ans.get("vision_route") or {}).get("choice", "small_vision")),
-                selected_tools=selected_tools,
-            )
-            return signals, CallTelemetry(
-                provider="cloudflare",
-                model="@cf/cloudflare/clef-omni",
-                role="router",
-                wall_ms=round(wall_ms, 1),
-                equiv_usd=CLEF_EQUIV_USD,
-                ok=True,
-            )
-        except Exception as exc:
-            wall_ms = (time.perf_counter() - t0) * 1000.0
-            return self._fallback_signals(query), CallTelemetry(
-                provider="cloudflare",
-                model="@cf/cloudflare/clef-omni",
-                role="router",
-                wall_ms=round(wall_ms, 1),
-                ok=False,
-                error=str(exc)[:120],
-            )
 
     @staticmethod
     def _fallback_signals(query: str) -> ControlPlaneSignals:
@@ -560,72 +689,80 @@ class ProviderHub:
     ) -> tuple[list[dict[str, str]], CallTelemetry]:
         cache_key = f"{depth}:{query.strip().lower()}"
         now = time.monotonic()
-        if use_cache:
-            with self._cache_lock:
-                entry = self._tavily_cache.get(cache_key)
-                if entry is not None and entry[1] > now:
-                    return entry[0], CallTelemetry(
-                        provider="tavily",
-                        model=f"tavily-{depth}-cache",
-                        role="web_search",
-                        wall_ms=0.5,
-                        equiv_usd=0.0,
-                        ok=True,
-                    )
+        with trace_span("provider.tavily", "web_search", attributes={"depth": depth, "max_results": max_results}) as sp:
+            if use_cache:
+                with self._cache_lock:
+                    entry = self._tavily_cache.get(cache_key)
+                    if entry is not None and entry[1] > now:
+                        sp.set_attributes(cache_hit=True, result_count=len(entry[0]), ok=True, equiv_usd=0.0)
+                        return entry[0], CallTelemetry(
+                            provider="tavily",
+                            model=f"tavily-{depth}-cache",
+                            role="web_search",
+                            wall_ms=0.5,
+                            equiv_usd=0.0,
+                            ok=True,
+                        )
 
-        url = "https://api.tavily.com/search"
-        payload = {
-            "api_key": self._settings.tavily_api_key,
-            "query": query,
-            "search_depth": depth,
-            "max_results": max_results,
-            "include_answer": False,
-            "include_raw_content": False,
-        }
-        t0 = time.perf_counter()
-        try:
-            resp = self._session().post(url, json=payload, timeout=7.0)
-            wall_ms = (time.perf_counter() - t0) * 1000.0
-            if resp.status_code != 200:
+            url = "https://api.tavily.com/search"
+            payload = {
+                "api_key": self._settings.tavily_api_key,
+                "query": query,
+                "search_depth": depth,
+                "max_results": max_results,
+                "include_answer": False,
+                "include_raw_content": False,
+            }
+            t0 = time.perf_counter()
+            try:
+                resp = self._session().post(url, json=payload, timeout=7.0)
+                wall_ms = (time.perf_counter() - t0) * 1000.0
+                if resp.status_code != 200:
+                    sp.set_status("error")
+                    sp.set_attributes(cache_hit=False, http_status=resp.status_code, ok=False, result_count=0)
+                    return [], CallTelemetry(
+                        provider="tavily",
+                        model=f"tavily-{depth}",
+                        role="web_search",
+                        wall_ms=round(wall_ms, 1),
+                        ok=False,
+                        error=f"HTTP {resp.status_code}",
+                    )
+                results = [
+                    {
+                        "title": str(item.get("title", ""))[:80],
+                        "url": str(item.get("url", ""))[:180],
+                        "content": str(item.get("content", ""))[:260],
+                    }
+                    for item in (resp.json().get("results") or [])[:max_results]
+                ]
+                with self._cache_lock:
+                    expired = [k for k, (_, exp) in self._tavily_cache.items() if exp <= now]
+                    for k in expired:
+                        del self._tavily_cache[k]
+                    self._tavily_cache[cache_key] = (results, now + 90.0)
+                sp.set_attributes(cache_hit=False, http_status=200, ok=True, result_count=len(results), equiv_usd=TAVILY_EQUIV_USD)
+                return results, CallTelemetry(
+                    provider="tavily",
+                    model=f"tavily-{depth}",
+                    role="web_search",
+                    wall_ms=round(wall_ms, 1),
+                    equiv_usd=TAVILY_EQUIV_USD,
+                    ok=True,
+                )
+            except Exception as exc:
+                wall_ms = (time.perf_counter() - t0) * 1000.0
+                err = str(exc)[:120]
+                sp.set_error(err)
+                sp.set_attributes(cache_hit=False, ok=False, result_count=0)
                 return [], CallTelemetry(
                     provider="tavily",
                     model=f"tavily-{depth}",
                     role="web_search",
                     wall_ms=round(wall_ms, 1),
                     ok=False,
-                    error=f"HTTP {resp.status_code}",
+                    error=err,
                 )
-            results = [
-                {
-                    "title": str(item.get("title", ""))[:80],
-                    "url": str(item.get("url", ""))[:180],
-                    "content": str(item.get("content", ""))[:260],
-                }
-                for item in (resp.json().get("results") or [])[:max_results]
-            ]
-            with self._cache_lock:
-                expired = [k for k, (_, exp) in self._tavily_cache.items() if exp <= now]
-                for k in expired:
-                    del self._tavily_cache[k]
-                self._tavily_cache[cache_key] = (results, now + 90.0)
-            return results, CallTelemetry(
-                provider="tavily",
-                model=f"tavily-{depth}",
-                role="web_search",
-                wall_ms=round(wall_ms, 1),
-                equiv_usd=TAVILY_EQUIV_USD,
-                ok=True,
-            )
-        except Exception as exc:
-            wall_ms = (time.perf_counter() - t0) * 1000.0
-            return [], CallTelemetry(
-                provider="tavily",
-                model=f"tavily-{depth}",
-                role="web_search",
-                wall_ms=round(wall_ms, 1),
-                ok=False,
-                error=str(exc)[:120],
-            )
 
     def call_openrouter_chat(
         self,
@@ -650,43 +787,61 @@ class ProviderHub:
             "max_tokens": max_tokens,
             "reasoning": {"effort": "none"},
         }
-        t0 = time.perf_counter()
-        try:
-            resp = self._session().post(url, headers=headers, json=payload, timeout=timeout)
-            wall_ms = (time.perf_counter() - t0) * 1000.0
-            if resp.status_code != 200:
+        with trace_span(
+            "provider.openrouter",
+            f"chat.{role}",
+            attributes={"model": model, "role": role, "max_tokens": max_tokens},
+        ) as sp:
+            t0 = time.perf_counter()
+            try:
+                resp = self._session().post(url, headers=headers, json=payload, timeout=timeout)
+                wall_ms = (time.perf_counter() - t0) * 1000.0
+                if resp.status_code != 200:
+                    err = f"HTTP {resp.status_code}: {resp.text[:120]}"
+                    sp.set_status("error")
+                    sp.set_attributes(http_status=resp.status_code, ok=False, error=err)
+                    return "", CallTelemetry(
+                        provider="openrouter",
+                        model=model,
+                        role=role,
+                        wall_ms=round(wall_ms, 1),
+                        ok=False,
+                        error=err,
+                    )
+                data = resp.json()
+                txt = (data["choices"][0]["message"].get("content") or "").strip()
+                u = data.get("usage") or {}
+                pt, ct = int(u.get("prompt_tokens") or 0), int(u.get("completion_tokens") or 0)
+                pin, pout = PROD_PRICE_PER_M.get(model, (0.02, 0.10))
+                usd = (pt * pin + ct * pout) / 1_000_000.0
+                self.ledger.update(f"{model}:none", wall_ms, 100.0, ct, wall_ms)
+                sp.set_attributes(
+                    http_status=200,
+                    ok=True,
+                    prompt_tokens=pt,
+                    completion_tokens=ct,
+                    equiv_usd=round(usd, 7),
+                )
+                return txt, CallTelemetry(
+                    provider="openrouter",
+                    model=model,
+                    role=role,
+                    wall_ms=round(wall_ms, 1),
+                    prompt_tokens=pt,
+                    completion_tokens=ct,
+                    equiv_usd=round(usd, 7),
+                    ok=True,
+                )
+            except Exception as exc:
+                wall_ms = (time.perf_counter() - t0) * 1000.0
+                err = str(exc)[:120]
+                sp.set_error(err)
+                sp.set_attributes(ok=False)
                 return "", CallTelemetry(
                     provider="openrouter",
                     model=model,
                     role=role,
                     wall_ms=round(wall_ms, 1),
                     ok=False,
-                    error=f"HTTP {resp.status_code}: {resp.text[:120]}",
+                    error=err,
                 )
-            data = resp.json()
-            txt = (data["choices"][0]["message"].get("content") or "").strip()
-            u = data.get("usage") or {}
-            pt, ct = int(u.get("prompt_tokens") or 0), int(u.get("completion_tokens") or 0)
-            pin, pout = PROD_PRICE_PER_M.get(model, (0.02, 0.10))
-            usd = (pt * pin + ct * pout) / 1_000_000.0
-            self.ledger.update(f"{model}:none", wall_ms, 100.0, ct, wall_ms)
-            return txt, CallTelemetry(
-                provider="openrouter",
-                model=model,
-                role=role,
-                wall_ms=round(wall_ms, 1),
-                prompt_tokens=pt,
-                completion_tokens=ct,
-                equiv_usd=round(usd, 7),
-                ok=True,
-            )
-        except Exception as exc:
-            wall_ms = (time.perf_counter() - t0) * 1000.0
-            return "", CallTelemetry(
-                provider="openrouter",
-                model=model,
-                role=role,
-                wall_ms=round(wall_ms, 1),
-                ok=False,
-                error=str(exc)[:120],
-            )

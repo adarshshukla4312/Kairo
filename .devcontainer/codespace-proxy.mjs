@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
@@ -21,7 +22,13 @@ const MIME_TYPES = {
   ".woff2": "font/woff2",
 };
 
+function logProxyEvent(payload) {
+  console.log(JSON.stringify({ ts: new Date().toISOString(), service: "codespace-proxy", ...payload }));
+}
+
 function proxyApi(req, res) {
+  const t0 = performance.now();
+  const reqId = String(req.headers["x-request-id"] || `req_${crypto.randomBytes(6).toString("hex")}`);
   const upstream = http.request(
     {
       hostname: API_HOST,
@@ -30,21 +37,43 @@ function proxyApi(req, res) {
       method: req.method,
       headers: {
         ...req.headers,
+        "x-request-id": reqId,
         host: `${API_HOST}:${API_PORT}`,
       },
     },
     (upRes) => {
-      res.writeHead(upRes.statusCode || 502, upRes.headers);
+      const headers = { ...upRes.headers, "x-request-id": upRes.headers["x-request-id"] || reqId };
+      res.writeHead(upRes.statusCode || 502, headers);
       if (typeof res.flushHeaders === "function") {
         res.flushHeaders();
       }
+      upRes.on("end", () => {
+        logProxyEvent({
+          component: "proxy",
+          event: "api_request",
+          request_id: reqId,
+          method: req.method,
+          path: (req.url || "").split("?")[0],
+          status: upRes.statusCode || 502,
+          duration_ms: Math.round((performance.now() - t0) * 10) / 10,
+        });
+      });
       upRes.pipe(res);
     },
   );
   upstream.setTimeout(120000);
   upstream.on("error", (err) => {
+    logProxyEvent({
+      component: "proxy",
+      event: "api_proxy_error",
+      request_id: reqId,
+      method: req.method,
+      path: (req.url || "").split("?")[0],
+      error: err.message,
+      duration_ms: Math.round((performance.now() - t0) * 10) / 10,
+    });
     if (!res.headersSent) {
-      res.writeHead(502, { "Content-Type": "application/json; charset=utf-8" });
+      res.writeHead(502, { "Content-Type": "application/json; charset=utf-8", "x-request-id": reqId });
     }
     res.end(JSON.stringify({ error: "kairo-api unreachable", detail: err.message }));
   });
@@ -82,5 +111,5 @@ const server = http.createServer((req, res) => {
 });
 
 server.listen(LISTEN_PORT, "0.0.0.0", () => {
-  console.log(`[codespace-proxy] Serving ${DIST_DIR} and /api -> ${API_HOST}:${API_PORT} on :${LISTEN_PORT}`);
+  logProxyEvent({ component: "proxy", event: "listening", port: LISTEN_PORT, dist_dir: DIST_DIR, api: `${API_HOST}:${API_PORT}` });
 });

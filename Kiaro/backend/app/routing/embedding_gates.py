@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import json
+import logging
 import time
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from tokenizers import Tokenizer
 from app.contracts import EmbeddingGateScores, STTTelemetry
 from app.ort_session import build_ort_session_options
 from app.routing.deterministic import check_simple_safety_veto
+from app.telemetry.tracing import submit_traced, trace_span
 
 
 class OnnxCosineGate:
@@ -35,28 +37,35 @@ class OnnxCosineGate:
             return True
         if self._load_error is not None:
             return False
-        try:
-            onnx_path = self._dir / "model_int8.onnx"
-            tok_path = self._dir / "tokenizer.json"
-            cfg_path = self._dir / "router_config.json"
-            if not onnx_path.exists() or not tok_path.exists():
-                raise FileNotFoundError(f"Missing ONNX gate artifacts in {self._dir}")
+        with trace_span(
+            "routing.gates",
+            "onnx_load",
+            attributes={"model_dir": self._dir.name},
+        ) as sp:
+            try:
+                onnx_path = self._dir / "model_int8.onnx"
+                tok_path = self._dir / "tokenizer.json"
+                cfg_path = self._dir / "router_config.json"
+                if not onnx_path.exists() or not tok_path.exists():
+                    raise FileNotFoundError(f"Missing ONNX gate artifacts in {self._dir}")
 
-            if cfg_path.exists():
-                cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-                self._max_len = int(cfg.get("max_len", 96))
-                self._threshold = float(cfg.get("threshold", 0.65))
+                if cfg_path.exists():
+                    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                    self._max_len = int(cfg.get("max_len", 96))
+                    self._threshold = float(cfg.get("threshold", 0.65))
 
-            so = build_ort_session_options(self._intra_threads)
+                so = build_ort_session_options(self._intra_threads)
 
-            self._sess = ort.InferenceSession(str(onnx_path), sess_options=so, providers=["CPUExecutionProvider"])
-            self._tok = Tokenizer.from_file(str(tok_path))
-            self._tok.enable_truncation(max_length=self._max_len)
-            self._tok.no_padding()
-            return True
-        except Exception as exc:
-            self._load_error = f"{type(exc).__name__}: {exc}"
-            return False
+                self._sess = ort.InferenceSession(str(onnx_path), sess_options=so, providers=["CPUExecutionProvider"])
+                self._tok = Tokenizer.from_file(str(tok_path))
+                self._tok.enable_truncation(max_length=self._max_len)
+                self._tok.no_padding()
+                sp.set_attributes(max_len=self._max_len, threshold=self._threshold, loaded=True)
+                return True
+            except Exception as exc:
+                self._load_error = f"{type(exc).__name__}: {exc}"
+                sp.set_error(self._load_error)
+                return False
 
     def embed(self, text: str) -> np.ndarray | None:
         """Return L2-normalized 384-d BGE-small embedding from the local ONNX session."""
@@ -112,36 +121,55 @@ class LocalGateBundle:
         return self._simple.embed(text)
 
     def warmup(self) -> bool:
-        s_ok = self._simple.is_available()
-        w_ok = self._web.is_available()
-        if s_ok:
-            self._simple.predict_positive_prob("hello")
-        if w_ok:
-            self._web.predict_positive_prob("hello")
-        return s_ok and w_ok
+        with trace_span("routing.gates", "warmup") as sp:
+            s_ok = self._simple.is_available()
+            w_ok = self._web.is_available()
+            if s_ok:
+                self._simple.predict_positive_prob("hello")
+            if w_ok:
+                self._web.predict_positive_prob("hello")
+            loaded = s_ok and w_ok
+            sp.set_attributes(simple_loaded=s_ok, web_loaded=w_ok, gates_loaded=loaded)
+            if not loaded:
+                sp.set_status("fallback")
+            return loaded
 
     def evaluate(self, query: str, stt: STTTelemetry | None = None) -> EmbeddingGateScores:
-        s_ok = self._simple.is_available()
-        w_ok = self._web.is_available()
-        if not (s_ok and w_ok):
-            return EmbeddingGateScores(gates_loaded=False)
+        with trace_span("routing.gates", "evaluate", level=logging.DEBUG) as sp:
+            s_ok = self._simple.is_available()
+            w_ok = self._web.is_available()
+            if not (s_ok and w_ok):
+                sp.set_status("skipped")
+                sp.set_attributes(gates_loaded=False, simple_loaded=s_ok, web_loaded=w_ok)
+                return EmbeddingGateScores(gates_loaded=False)
 
-        f_s = self._pool.submit(self._simple.predict_positive_prob, query)
-        f_w = self._pool.submit(self._web.predict_positive_prob, query)
-        p_simple, lat_s = f_s.result()
-        p_web, lat_w = f_w.result()
+            f_s = submit_traced(self._pool, self._simple.predict_positive_prob, query)
+            f_w = submit_traced(self._pool, self._web.predict_positive_prob, query)
+            p_simple, lat_s = f_s.result()
+            p_web, lat_w = f_w.result()
 
-        veto = check_simple_safety_veto(query, stt=stt)
-        simple_passed = (p_simple >= self._simple_thresh) and (p_web < 0.15) and (veto is None)
-        web_triggered = p_web >= self._web_thresh
+            veto = check_simple_safety_veto(query, stt=stt)
+            simple_passed = (p_simple >= self._simple_thresh) and (p_web < 0.15) and (veto is None)
+            web_triggered = p_web >= self._web_thresh
 
-        return EmbeddingGateScores(
-            p_simple=p_simple,
-            p_web=p_web,
-            simple_latency_ms=lat_s,
-            web_latency_ms=lat_w,
-            simple_passed=simple_passed,
-            web_triggered=web_triggered,
-            safety_veto_reason=veto,
-            gates_loaded=True,
-        )
+            sp.set_attributes(
+                p_simple=p_simple,
+                p_web=p_web,
+                simple_latency_ms=lat_s,
+                web_latency_ms=lat_w,
+                simple_passed=simple_passed,
+                web_triggered=web_triggered,
+                safety_veto_reason=veto or "",
+                gates_loaded=True,
+            )
+
+            return EmbeddingGateScores(
+                p_simple=p_simple,
+                p_web=p_web,
+                simple_latency_ms=lat_s,
+                web_latency_ms=lat_w,
+                simple_passed=simple_passed,
+                web_triggered=web_triggered,
+                safety_veto_reason=veto,
+                gates_loaded=True,
+            )

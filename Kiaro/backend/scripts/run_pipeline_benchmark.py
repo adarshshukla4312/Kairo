@@ -1,3 +1,4 @@
+# ruff: noqa: E402
 """Live 34-query production benchmark runner comparing Always-Small, Always-Large, and KAIRO Adaptive.
 
 Runs every query live against real providers, local ONNX models, and Persistent Hybrid RAG,
@@ -15,7 +16,7 @@ import math
 import re
 import sys
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,11 @@ from app.providers.hub import GroqPromptGuard, ProviderHub
 from app.rag.store import LocalRAGStore
 from app.routing.embedding_gates import LocalGateBundle, OnnxCosineGate
 from app.security.prompt_guard import CompositePromptGuard, LocalOnnxPromptGuard22M
+from app.telemetry.baseline import build_baseline_snapshot, render_baseline_markdown
+from app.telemetry.d1_store import create_trace_store
+from app.telemetry.logging import configure_logging
+from app.telemetry.store import TraceStore
+from app.telemetry.tracing import bind_request_context
 
 
 @dataclass(frozen=True)
@@ -486,23 +492,52 @@ def regrade_report(report_path: Path) -> dict[str, Any]:
     return payload
 
 
+def _extract_stage_ms(tr: Any) -> dict[str, float]:
+    out = {"guard": 0.0, "gates": 0.0, "router": 0.0, "rag": 0.0, "exec": 0.0}
+    for sp in getattr(tr, "spans", []):
+        key = f"{sp.component}.{sp.operation}"
+        if key == "security.inspect_input":
+            out["guard"] = round(max(out["guard"], sp.duration_ms), 2)
+        elif key == "routing.gates.evaluate":
+            out["gates"] = round(max(out["gates"], sp.duration_ms), 2)
+        elif key == "provider.clef.decision_route":
+            out["router"] = round(max(out["router"], sp.duration_ms), 2)
+        elif key == "rag.retrieve":
+            out["rag"] = round(max(out["rag"], sp.duration_ms), 2)
+        elif key == "orchestrator.stage3_execute_plan":
+            out["exec"] = round(max(out["exec"], sp.duration_ms), 2)
+    return out
+
+
 def main(argv: list[str] | None = None) -> int:
+    ts_tag = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     parser = argparse.ArgumentParser(description="Run KAIRO 34-query production benchmark.")
     parser.add_argument("--regrade", action="store_true", help="Re-apply grading rules without re-running API calls.")
     parser.add_argument("--kairo-only", action="store_true", help="Re-run only KAIRO Adaptive and keep saved baseline results.")
     parser.add_argument("--sleep", type=float, default=None, help="Pause in seconds between cloud-calling queries.")
+    parser.add_argument("--run-tag", default=f"bench_pipeline_{ts_tag}", help="Correlation tag attached to all persisted traces/logs.")
+    parser.add_argument("--out", type=Path, default=None, help="Output JSON path (default: data/benchmarks/pipeline_benchmark_live.json).")
+    parser.add_argument("--trace-db", type=Path, default=None, help="SQLite TraceStore DB path (default: settings.trace_db_path).")
+    parser.add_argument("--local-only", action="store_true", help="Force local SQLite store even if Cloudflare D1 is configured.")
+    parser.add_argument("--save-baseline", default=None, help="Optional baseline name to snapshot into TraceStore and data/benchmarks/baselines/.")
+    parser.add_argument("--no-persist-traces", action="store_true", help="Skip persisting TelemetryTraces into SQLite TraceStore.")
     args = parser.parse_args(argv)
 
     settings = get_settings()
-    out_path = settings.benchmarks_dir / "pipeline_benchmark_live.json"
+    configure_logging(settings)
+    out_path = args.out or (settings.benchmarks_dir / "pipeline_benchmark_live.json")
     if args.regrade:
         payload = regrade_report(out_path)
         print("Regraded benchmark report:", out_path)
         print("Summaries:", json.dumps(payload["summaries"], indent=2))
         return 0
 
+    if args.trace_db or args.local_only:
+        trace_store: Any = TraceStore(args.trace_db or settings.trace_db_path, max_rows=settings.kairo_trace_max_rows)
+    else:
+        trace_store = create_trace_store(settings, sync_write=True)
     existing_by_id: dict[str, dict[str, Any]] = {}
-    if args.kairo_only:
+    if args.kairo_only and out_path.exists():
         existing_payload = json.loads(out_path.read_text(encoding="utf-8"))
         existing_by_id = {q["id"]: q for q in existing_payload.get("queries", [])}
 
@@ -532,7 +567,7 @@ def main(argv: list[str] | None = None) -> int:
     baselines = BaselineRunner(hub=hub, guard=guard, sla_ms=settings.sla_ms, compare_large_model=settings.compare_large_model)
 
     mode_label = "KAIRO Adaptive only" if args.kairo_only else "3 pipelines"
-    print(f"Running {len(PRODUCTION_BENCHMARKS)} production benchmark queries ({mode_label}, sleep={pause_s}s)...")
+    print(f"Running {len(PRODUCTION_BENCHMARKS)} production benchmark queries ({mode_label}, sleep={pause_s}s, run_tag={args.run_tag})...")
     queries_out: list[dict[str, Any]] = []
     kairo_recs: list[dict[str, Any]] = []
     small_recs: list[dict[str, Any]] = []
@@ -542,11 +577,17 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[{idx:02d}/{len(PRODUCTION_BENCHMARKS)}] {spec.id} ({spec.category}): {spec.query[:68]}")
 
         # 1. KAIRO Adaptive
-        tr = orch.run(InferRequest(query=spec.query, policy_mode=PolicyMode.AUTO))
+        with bind_request_context(environment=settings.resolved_env, run_tag=args.run_tag):
+            tr = orch.run(InferRequest(query=spec.query, policy_mode=PolicyMode.AUTO))
+        if not args.no_persist_traces:
+            trace_store.save(tr)
         k_pass = grade_response(spec, tr.answer, blocked=tr.blocked)
         retries_429 = sum(c.retries_429 for c in tr.calls)
         k_rec = {
             "passed": k_pass,
+            "trace_id": tr.trace_id,
+            "router_model": tr.router_model,
+            "skipped_clef": bool(tr.signals.skipped_clef),
             "wall_ms": round(tr.wall_ms, 1),
             "under_sla": bool(tr.under_sla),
             "cost_usd": round(tr.cost.total_equiv_usd, 7),
@@ -558,6 +599,16 @@ def main(argv: list[str] | None = None) -> int:
             "verified": bool(tr.verified),
             "blocked": bool(tr.blocked),
             "citations": len(tr.citations),
+            "signals": tr.signals.model_dump(),
+            "gates": {
+                "p_simple": tr.gates.p_simple,
+                "p_web": tr.gates.p_web,
+                "simple_passed": tr.gates.simple_passed,
+                "web_triggered": tr.gates.web_triggered,
+                "safety_veto_reason": tr.gates.safety_veto_reason,
+            },
+            "stage_ms": _extract_stage_ms(tr),
+            "span_count": len(tr.spans),
             "answer": tr.answer[:600],
         }
         kairo_recs.append(k_rec)
@@ -645,6 +696,7 @@ def main(argv: list[str] | None = None) -> int:
 
     payload = {
         "generated_at": datetime.now(timezone.utc).isoformat(),
+        "run_tag": args.run_tag,
         "large_model": settings.compare_large_model,
         "small_model": "openai/gpt-oss-20b",
         "cost_basis": "actual_incurred",
@@ -657,10 +709,31 @@ def main(argv: list[str] | None = None) -> int:
         "queries": queries_out,
     }
 
-    out_path = settings.benchmarks_dir / "pipeline_benchmark_live.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     print("\nSaved benchmark report to:", out_path)
     print("Summaries:", json.dumps(payload["summaries"], indent=2))
+
+    if args.save_baseline and not args.no_persist_traces:
+        snap = build_baseline_snapshot(
+            trace_store,
+            name=args.save_baseline,
+            run_tag=args.run_tag,
+            source="pipeline_benchmark",
+            quality_metrics={
+                "accuracy_pct": payload["summaries"]["kairo_adaptive"]["accuracy_pct"],
+                "n_queries": len(queries_out),
+                "categories": categories_summary,
+            },
+        )
+        trace_store.save_baseline(snap)
+        b_dir = settings.benchmarks_dir / "baselines"
+        b_dir.mkdir(parents=True, exist_ok=True)
+        (b_dir / f"{args.save_baseline}.json").write_text(snap.model_dump_json(indent=2), encoding="utf-8")
+        (b_dir / f"{args.save_baseline}.md").write_text(render_baseline_markdown(snap), encoding="utf-8")
+        print("Saved baseline snapshot:", b_dir / f"{args.save_baseline}.json")
+    if hasattr(trace_store, "flush"):
+        trace_store.flush(timeout_s=10.0)
     return 0
 
 

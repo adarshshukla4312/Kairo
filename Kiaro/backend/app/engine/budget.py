@@ -8,6 +8,7 @@ from app.contracts import (
     PolicyMode,
 )
 from app.media.compress import pick_image_profile
+from app.telemetry.tracing import trace_span
 
 
 def solve_budget(
@@ -24,6 +25,46 @@ def solve_budget(
     sla_ms: float = 2000.0,
 ) -> BudgetEnvelope:
     """Allocate model tier, token headroom, tail-hedge timing, and verification plan."""
+    with trace_span("budget", "solve_budget", attributes={"policy_mode": policy_mode.value, "sla_rem_ms": round(sla_rem_ms, 1)}) as sp:
+        env = _solve_budget_inner(
+            query=query,
+            signals=signals,
+            policy_mode=policy_mode,
+            sla_rem_ms=sla_rem_ms,
+            has_web_results=has_web_results,
+            has_calc=has_calc,
+            is_voi_clarify=is_voi_clarify,
+            wants_vision=wants_vision,
+            has_captured_frame=has_captured_frame,
+            sla_ms=sla_ms,
+        )
+        sp.set_attributes(
+            plan=env.plan.value,
+            band=env.band,
+            max_completion_tokens=env.max_completion_tokens,
+            reasoning_effort=env.reasoning_effort,
+            hedge_after_ms=env.hedge_after_ms,
+            verify_enabled=env.verify_enabled,
+            cross_provider_verify=env.cross_provider_verify,
+            image_profile=env.image_profile,
+            reason=env.reason,
+        )
+        return env
+
+
+def _solve_budget_inner(
+    *,
+    query: str,
+    signals: ControlPlaneSignals,
+    policy_mode: PolicyMode,
+    sla_rem_ms: float,
+    has_web_results: bool,
+    has_calc: bool,
+    is_voi_clarify: bool,
+    wants_vision: bool,
+    has_captured_frame: bool,
+    sla_ms: float = 2000.0,
+) -> BudgetEnvelope:
     if wants_vision and has_captured_frame:
         use_large_vis = (
             signals.vision_route == "large_vision"

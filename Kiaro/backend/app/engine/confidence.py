@@ -1,12 +1,15 @@
 """5-Fold CV Logistic Confidence Calibrator fitted on N=132 real KAIRO runs."""
 from __future__ import annotations
 
+import logging
 import math
 import re
 from dataclasses import dataclass
 from typing import Any, Literal
 
 from app.contracts import ConfidenceBreakdown
+from app.telemetry.logging import log_event
+from app.telemetry.tracing import trace_span
 
 CALIB_BIAS = 2.0905
 CALIB_WEIGHTS: dict[str, float] = {
@@ -138,7 +141,7 @@ def calibrated_confidence(feats: dict[str, Any], answer: str) -> ConfidenceBreak
         ),
     }
 
-    return ConfidenceBreakdown(
+    result = ConfidenceBreakdown(
         calibrated=cal,
         raw_heuristic=raw,
         threshold=acceptance_threshold(vec["high_risk"]),
@@ -148,6 +151,17 @@ def calibrated_confidence(feats: dict[str, Any], answer: str) -> ConfidenceBreak
         contributions=contributions,
         penalties=penalties,
     )
+    log_event(
+        "confidence",
+        "calibrated",
+        level=logging.DEBUG,
+        calibrated=result.calibrated,
+        raw_heuristic=result.raw_heuristic,
+        threshold=result.threshold,
+        logit_z=result.logit_z,
+        penalties=result.penalties,
+    )
+    return result
 
 
 def evaluate_confidence_gate(
@@ -161,22 +175,36 @@ def evaluate_confidence_gate(
     min_escalate_sla_ms: float = 320.0,
 ) -> ConfidenceGateDecision:
     """Decide whether to accept, escalate, or safely abstain based on calibrated confidence."""
-    clean_ans = (answer or "").strip()
-    if not call_ok or len(clean_ans) < 3:
-        if can_escalate and sla_rem_ms >= min_escalate_sla_ms:
-            return ConfidenceGateDecision(action="escalate", reason="call_failed_or_empty")
-        return ConfidenceGateDecision(action="abstain", reason="call_failed_or_empty")
-
-    below_threshold = conf.calibrated < conf.threshold or conf.raw_heuristic < 0.45
-    if not below_threshold:
-        return ConfidenceGateDecision(action="accept", reason="ok")
-
-    if can_escalate and sla_rem_ms >= min_escalate_sla_ms:
-        return ConfidenceGateDecision(action="escalate", reason="below_threshold")
-
-    if high_risk >= 0.55:
-        return ConfidenceGateDecision(action="abstain", reason="high_risk_low_confidence")
-    if conf.calibrated < 0.55 or (conf.calibrated < conf.threshold - 0.12 and conf.raw_heuristic < 0.55):
-        return ConfidenceGateDecision(action="abstain", reason="critically_low_confidence")
-
-    return ConfidenceGateDecision(action="accept", reason="best_available_within_sla")
+    with trace_span(
+        "confidence",
+        "confidence_gate",
+        attributes={
+            "calibrated": conf.calibrated,
+            "raw_heuristic": conf.raw_heuristic,
+            "threshold": conf.threshold,
+            "high_risk": round(high_risk, 4),
+            "can_escalate": can_escalate,
+            "sla_rem_ms": round(sla_rem_ms, 1),
+        },
+    ) as sp:
+        clean_ans = (answer or "").strip()
+        if not call_ok or len(clean_ans) < 3:
+            dec = (
+                ConfidenceGateDecision(action="escalate", reason="call_failed_or_empty")
+                if (can_escalate and sla_rem_ms >= min_escalate_sla_ms)
+                else ConfidenceGateDecision(action="abstain", reason="call_failed_or_empty")
+            )
+        else:
+            below_threshold = conf.calibrated < conf.threshold or conf.raw_heuristic < 0.45
+            if not below_threshold:
+                dec = ConfidenceGateDecision(action="accept", reason="ok")
+            elif can_escalate and sla_rem_ms >= min_escalate_sla_ms:
+                dec = ConfidenceGateDecision(action="escalate", reason="below_threshold")
+            elif high_risk >= 0.55:
+                dec = ConfidenceGateDecision(action="abstain", reason="high_risk_low_confidence")
+            elif conf.calibrated < 0.55 or (conf.calibrated < conf.threshold - 0.12 and conf.raw_heuristic < 0.55):
+                dec = ConfidenceGateDecision(action="abstain", reason="critically_low_confidence")
+            else:
+                dec = ConfidenceGateDecision(action="accept", reason="best_available_within_sla")
+        sp.set_attributes(action=dec.action, reason=dec.reason)
+        return dec

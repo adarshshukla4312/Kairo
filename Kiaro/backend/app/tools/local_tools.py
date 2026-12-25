@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import logging
 import math
 import operator
 import re
@@ -10,6 +11,8 @@ from datetime import datetime, timezone
 from typing import Any, Callable
 
 import numpy as np
+
+from app.telemetry.tracing import trace_span
 
 LOCAL_KB: list[dict[str, Any]] = [
     {
@@ -268,97 +271,113 @@ def search_local_kb(
     min_score: float = 0.16,
 ) -> list[dict[str, Any]]:
     """Retrieve relevant local KB guides via ONNX semantic embeddings + IDF cosine similarity."""
-    q_tokens = _tokenize_kb(query)
-    if not q_tokens:
-        return []
+    with trace_span("tools", "local_kb_search", level=logging.DEBUG, attributes={"top_k": top_k}) as sp:
+        q_tokens = _tokenize_kb(query)
+        if not q_tokens:
+            sp.set_status("skipped")
+            sp.set_attributes(hits=0, top_score=0.0, used_onnx_embed=False)
+            return []
 
-    onnx_sims: list[float] | None = None
-    if embed_fn is not None:
-        q_emb = embed_fn(query)
-        if q_emb is not None:
-            key = id(embed_fn)
-            cached = _ONNX_KB_CACHE.get(key)
-            if cached is None:
-                raw_docs = [embed_fn(f"{d['title']}. {d['text']}") for d in LOCAL_KB]
-                if all(v is not None for v in raw_docs):
-                    arr = [v for v in raw_docs if v is not None]
-                    mean_v = np.mean(arr, axis=0)
-                    centered = [(v - mean_v) / max(float(np.linalg.norm(v - mean_v)), 1e-9) for v in arr]
-                    cached = (mean_v, centered)
-                    _ONNX_KB_CACHE[key] = cached
-            if cached is not None:
-                mean_v, centered_docs = cached
-                qc = (q_emb - mean_v) / max(float(np.linalg.norm(q_emb - mean_v)), 1e-9)
-                onnx_sims = [max(0.0, float(np.dot(qc, dv))) for dv in centered_docs]
+        onnx_sims: list[float] | None = None
+        if embed_fn is not None:
+            q_emb = embed_fn(query)
+            if q_emb is not None:
+                key = id(embed_fn)
+                cached = _ONNX_KB_CACHE.get(key)
+                if cached is None:
+                    raw_docs = [embed_fn(f"{d['title']}. {d['text']}") for d in LOCAL_KB]
+                    if all(v is not None for v in raw_docs):
+                        arr = [v for v in raw_docs if v is not None]
+                        mean_v = np.mean(arr, axis=0)
+                        centered = [(v - mean_v) / max(float(np.linalg.norm(v - mean_v)), 1e-9) for v in arr]
+                        cached = (mean_v, centered)
+                        _ONNX_KB_CACHE[key] = cached
+                if cached is not None:
+                    mean_v, centered_docs = cached
+                    qc = (q_emb - mean_v) / max(float(np.linalg.norm(q_emb - mean_v)), 1e-9)
+                    onnx_sims = [max(0.0, float(np.dot(qc, dv))) for dv in centered_docs]
 
-    scored: list[tuple[float, dict[str, Any]]] = []
-    for idx, doc in enumerate(LOCAL_KB):
-        lex_sim = _tfidf_cosine(q_tokens, _KB_DOCS_TOKENS[idx])
-        if onnx_sims is not None:
-            # Blend local ONNX semantic similarity with IDF cosine; require lexical relevance so unrelated cones don't match
-            score = (0.35 * onnx_sims[idx] + 0.65 * lex_sim) if lex_sim > 0.04 else 0.0
-        else:
-            score = lex_sim
-        if score >= min_score:
-            scored.append((round(score, 4), doc))
+        scored: list[tuple[float, dict[str, Any]]] = []
+        for idx, doc in enumerate(LOCAL_KB):
+            lex_sim = _tfidf_cosine(q_tokens, _KB_DOCS_TOKENS[idx])
+            if onnx_sims is not None:
+                # Blend local ONNX semantic similarity with IDF cosine; require lexical relevance so unrelated cones don't match
+                score = (0.35 * onnx_sims[idx] + 0.65 * lex_sim) if lex_sim > 0.04 else 0.0
+            else:
+                score = lex_sim
+            if score >= min_score:
+                scored.append((round(score, 4), doc))
 
-    scored.sort(key=lambda x: -x[0])
-    return [{"id": d["id"], "title": d["title"], "score": sc, "text": d["text"]} for sc, d in scored[:top_k]]
+        scored.sort(key=lambda x: -x[0])
+        hits = [{"id": d["id"], "title": d["title"], "score": sc, "text": d["text"]} for sc, d in scored[:top_k]]
+        sp.set_attributes(
+            hits=len(hits),
+            top_score=hits[0]["score"] if hits else 0.0,
+            used_onnx_embed=onnx_sims is not None,
+        )
+        return hits
 
 
 def speculative_local_prefetch(query: str, *, include_kb: bool = False) -> dict[str, Any]:
     """Run <3 ms arithmetic, unit conversions, and UTC timestamp capture."""
-    q_low = query.lower()
-    now_str = datetime.now(timezone.utc).strftime("%A, %B %d, %Y %H:%M UTC")
-    out: dict[str, Any] = {
-        "kb_hits": search_local_kb(query) if include_kb else [],
-        "calc_hits": [],
-        "unit_hits": [],
-        "recency_signal": False,
-        "utc_now": now_str,
-    }
+    with trace_span("tools", "speculative_prefetch", level=logging.DEBUG, attributes={"include_kb": include_kb}) as sp:
+        q_low = query.lower()
+        now_str = datetime.now(timezone.utc).strftime("%A, %B %d, %Y %H:%M UTC")
+        out: dict[str, Any] = {
+            "kb_hits": search_local_kb(query) if include_kb else [],
+            "calc_hits": [],
+            "unit_hits": [],
+            "recency_signal": False,
+            "utc_now": now_str,
+        }
 
-    for m in re.finditer(
-        r"(\([\d\s\+\-\*\/\^\.,]+\)(?:\s*[\+\-\*\/\^]\s*\([\d\s\+\-\*\/\^\.,]+\))*|"
-        r"\b\d+(?:\.\d+)?\s*(?:\^|\*\*|\*|\/)\s*\d+(?:\.\d+)?(?:\s*(?:divided by|\/|\*|\+|\-)\s*\d+(?:\.\d+)?)?)",
-        query,
-    ):
-        raw = m.group(0).replace("divided by", "/")
-        val = safe_eval_expr(raw)
-        if val is not None:
-            out["calc_hits"].append({"expr": raw.strip(), "value": round(val, 6)})
+        for m in re.finditer(
+            r"(\([\d\s\+\-\*\/\^\.,]+\)(?:\s*[\+\-\*\/\^]\s*\([\d\s\+\-\*\/\^\.,]+\))*|"
+            r"\b\d+(?:\.\d+)?\s*(?:\^|\*\*|\*|\/)\s*\d+(?:\.\d+)?(?:\s*(?:divided by|\/|\*|\+|\-)\s*\d+(?:\.\d+)?)?)",
+            query,
+        ):
+            raw = m.group(0).replace("divided by", "/")
+            val = safe_eval_expr(raw)
+            if val is not None:
+                out["calc_hits"].append({"expr": raw.strip(), "value": round(val, 6)})
 
-    m_pow = re.search(r"\(?(\d+(?:\.\d+)?)\s*\^\s*(\d+)\)?\s*divided by\s*(\d+(?:\.\d+)?)", q_low)
-    if m_pow:
-        a, b, c = float(m_pow.group(1)), float(m_pow.group(2)), float(m_pow.group(3))
-        if b <= 12 and c != 0:
-            p = a**b
-            out["calc_hits"].append({"expr": f"({a}^{int(b)})/{c}", "pow": p, "value": round(p / c, 6)})
+        m_pow = re.search(r"\(?(\d+(?:\.\d+)?)\s*\^\s*(\d+)\)?\s*divided by\s*(\d+(?:\.\d+)?)", q_low)
+        if m_pow:
+            a, b, c = float(m_pow.group(1)), float(m_pow.group(2)), float(m_pow.group(3))
+            if b <= 12 and c != 0:
+                p = a**b
+                out["calc_hits"].append({"expr": f"({a}^{int(b)})/{c}", "pow": p, "value": round(p / c, 6)})
 
-    m_kg = re.search(r"(\d+(?:\.\d+)?)\s*(?:kg|kilograms?)\b", q_low)
-    if m_kg and ("pound" in q_low or "lb" in q_low or "heavier" in q_low):
-        kg = float(m_kg.group(1))
-        out["unit_hits"].append({"from": f"{kg} kg", "to_lb": round(convert_units(kg, "kg", "lb"), 4)})
+        m_kg = re.search(r"(\d+(?:\.\d+)?)\s*(?:kg|kilograms?)\b", q_low)
+        if m_kg and ("pound" in q_low or "lb" in q_low or "heavier" in q_low):
+            kg = float(m_kg.group(1))
+            out["unit_hits"].append({"from": f"{kg} kg", "to_lb": round(convert_units(kg, "kg", "lb"), 4)})
 
-    m_f = re.search(r"(-?\d+(?:\.\d+)?)\s*°?\s*f\b", q_low)
-    if m_f and "celsius" in q_low:
-        f_val = float(m_f.group(1))
-        out["unit_hits"].append({"from": f"{f_val} F", "to_c": round(convert_units(f_val, "f", "c"), 2)})
+        m_f = re.search(r"(-?\d+(?:\.\d+)?)\s*°?\s*f\b", q_low)
+        if m_f and "celsius" in q_low:
+            f_val = float(m_f.group(1))
+            out["unit_hits"].append({"from": f"{f_val} F", "to_c": round(convert_units(f_val, "f", "c"), 2)})
 
-    recency_pats = [
-        r"\btoday\b",
-        r"\bright now\b",
-        r"\bcurrent\b",
-        r"\blatest\b",
-        r"\bmost recent\b",
-        r"\bexchange rate\b",
-        r"\bstock price\b",
-        r"\bweather in\b",
-        r"\b2025\b",
-        r"\b2026\b",
-    ]
-    med_personal = any(w in q_low for w in ["ibuprofen", "advil", "tylenol", "nyquil", "dose", "child", "lakh", "savings", "nifty"])
-    if not med_personal and any(re.search(p, q_low) for p in recency_pats):
-        out["recency_signal"] = True
+        recency_pats = [
+            r"\btoday\b",
+            r"\bright now\b",
+            r"\bcurrent\b",
+            r"\blatest\b",
+            r"\bmost recent\b",
+            r"\bexchange rate\b",
+            r"\bstock price\b",
+            r"\bweather in\b",
+            r"\b2025\b",
+            r"\b2026\b",
+        ]
+        med_personal = any(w in q_low for w in ["ibuprofen", "advil", "tylenol", "nyquil", "dose", "child", "lakh", "savings", "nifty"])
+        if not med_personal and any(re.search(p, q_low) for p in recency_pats):
+            out["recency_signal"] = True
 
-    return out
+        sp.set_attributes(
+            calc_hits_count=len(out["calc_hits"]),
+            unit_hits_count=len(out["unit_hits"]),
+            kb_hits_count=len(out["kb_hits"]),
+            recency_signal=out["recency_signal"],
+        )
+        return out
