@@ -23,6 +23,12 @@ export interface STTTelemetry {
   compression_ratio?: number;
   speech_ratio?: number;
   filtered_segments?: number;
+  audio_id?: string;
+  audio_r2_key?: string;
+  audio_kb?: number;
+  audio_content_type?: string;
+  audio_storage?: "" | "disk" | "r2";
+  audio_url?: string;
 }
 
 export interface SecurityVerdict {
@@ -126,9 +132,57 @@ export interface DagNodeState {
   detail: string;
 }
 
+export interface MediaAssetRef {
+  media_id: string;
+  sha256: string;
+  r2_key: string;
+  content_type: string;
+  orig_kb: number;
+  stored_kb: number;
+  width: number;
+  height: number;
+  storage: "memory" | "disk" | "r2";
+  url: string;
+}
+
+export interface MediaUploadResponse {
+  media_id: string;
+  raw_kb: number;
+  stored_kb?: number;
+  saved_pct?: number;
+  content_type?: string;
+  width?: number;
+  height?: number;
+  r2_key?: string;
+  storage?: "memory" | "disk" | "r2";
+  url?: string;
+  deduplicated?: boolean;
+  ephemeral?: boolean;
+}
+
+export interface TraceSpan {
+  span_id: string;
+  parent_span_id: string | null;
+  trace_id: string;
+  request_id: string;
+  component: string;
+  operation: string;
+  started_at: string;
+  start_offset_ms: number;
+  duration_ms: number;
+  status: "ok" | "error" | "skipped" | "blocked" | "cancelled" | "fallback";
+  attributes: Record<string, unknown>;
+  error?: string | null;
+}
+
 export interface TelemetryTrace {
   trace_id: string;
   created_at: string;
+  request_id?: string;
+  session_id?: string;
+  environment?: string;
+  run_tag?: string;
+  router_model?: string;
   query: string;
   input_mode: InputMode;
   policy_mode: PolicyMode;
@@ -156,11 +210,14 @@ export interface TelemetryTrace {
   image_raw_kb: number;
   image_sent_kb: number;
   image_kb_saved: number;
+  media_assets?: MediaAssetRef[];
   security: SecurityVerdict;
   gates: EmbeddingGateScores;
   signals: ControlPlaneSignals;
   budget: BudgetEnvelope;
+  stt?: STTTelemetry | null;
   calls: CallTelemetry[];
+  spans?: TraceSpan[];
   dag_nodes: DagNodeState[];
   citations: Array<{ title: string; kind: string; url?: string; snippet: string }>;
   tool_outputs: Record<string, unknown>;
@@ -168,10 +225,22 @@ export interface TelemetryTrace {
 
 export interface HealthStatus {
   status: string;
+  environment?: string;
+  log_format?: string;
+  log_level?: string;
+  run_tag?: string;
   onnx_gates_loaded: boolean;
   providers: Record<string, boolean>;
   ewma_ms: Record<string, { ms: number; queue_ms: number; tps: number }>;
   sla_ms: number;
+  telemetry?: {
+    traces: number;
+    spans: number;
+    events: number;
+    baselines: number;
+  };
+  telemetry_backend?: Record<string, unknown>;
+  media_backend?: Record<string, unknown>;
 }
 
 export interface BaselineResult {

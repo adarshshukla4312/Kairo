@@ -4,6 +4,7 @@ Groq whisper-large-v3-turbo -> whisper-large-v3 escalation, and Cloudflare Worke
 from __future__ import annotations
 
 import io
+import logging
 import re
 import wave
 from dataclasses import dataclass
@@ -12,6 +13,8 @@ from typing import Any, Iterable, Protocol
 import numpy as np
 
 from app.contracts import STTTelemetry
+from app.telemetry.logging import log_event
+from app.telemetry.tracing import trace_span
 
 MAX_AUDIO_BYTES = 24 * 1024 * 1024  # 24 MB safety cap below Groq's 25 MB limit
 TARGET_SAMPLE_RATE = 16_000
@@ -629,118 +632,217 @@ class AdaptiveSTTEngine:
         kb_titles: Iterable[str] | None = None,
         hint: str | None = None,
     ) -> tuple[str, STTTelemetry]:
+        text, tel, _ = self.transcribe_with_audio(
+            audio_bytes,
+            filename=filename,
+            content_type=content_type,
+            language=language,
+            kb_titles=kb_titles,
+            hint=hint,
+        )
+        return text, tel
+
+    def transcribe_with_audio(
+        self,
+        audio_bytes: bytes,
+        *,
+        filename: str = "speech.wav",
+        content_type: str = "audio/wav",
+        language: str | None = "en",
+        kb_titles: Iterable[str] | None = None,
+        hint: str | None = None,
+    ) -> tuple[str, STTTelemetry, ConditionedAudio]:
         if not audio_bytes:
             raise ValueError("Empty audio upload")
         if len(audio_bytes) > MAX_AUDIO_BYTES:
             raise OverflowError("Audio payload exceeds 24 MB limit")
 
         req_lang = normalize_language(language)
-        conditioned = condition_wav_for_whisper(audio_bytes, filename=filename, content_type=content_type)
+        with trace_span(
+            "stt",
+            "transcribe",
+            attributes={
+                "input_bytes": len(audio_bytes),
+                "requested_language": req_lang or "auto",
+                "has_hint": bool(hint),
+            },
+        ) as sp:
+            with trace_span("stt", "dsp_condition") as dsp_sp:
+                conditioned = condition_wav_for_whisper(audio_bytes, filename=filename, content_type=content_type)
+                dsp_sp.set_attributes(
+                    was_wav=conditioned.was_wav,
+                    content_type=conditioned.content_type,
+                    duration_s=conditioned.duration_s,
+                    peak_rms=conditioned.peak_rms,
+                    speech_ratio=conditioned.speech_ratio,
+                    is_silent=conditioned.is_silent,
+                )
 
-        # Short-circuit dead silence locally (0 API calls, 0 hallucinations)
-        if conditioned.is_silent:
-            return "", STTTelemetry(
-                avg_logprob=-1.5,
-                no_speech_prob=0.99,
-                duration_s=conditioned.duration_s,
-                engine="local_silence_gate",
-                language=req_lang or "en",
-                escalated=False,
-                compression_ratio=1.0,
-                speech_ratio=0.0,
-                filtered_segments=0,
-            )
+            # Short-circuit dead silence locally (0 API calls, 0 hallucinations)
+            if conditioned.is_silent:
+                sp.set_status("skipped")
+                sp.set_attributes(engine="local_silence_gate", duration_s=conditioned.duration_s, text_len=0)
+                return "", STTTelemetry(
+                    avg_logprob=-1.5,
+                    no_speech_prob=0.99,
+                    duration_s=conditioned.duration_s,
+                    engine="local_silence_gate",
+                    language=req_lang or "en",
+                    escalated=False,
+                    compression_ratio=1.0,
+                    speech_ratio=0.0,
+                    filtered_segments=0,
+                ), conditioned
 
-        # Backward compatibility for simple fake hubs in unit tests that only define call_groq_stt
-        if not hasattr(self._hub, "call_groq_stt_verbose") and hasattr(self._hub, "call_groq_stt"):
-            return self._hub.call_groq_stt(
-                conditioned.audio_bytes,
-                filename=conditioned.filename,
-                content_type=conditioned.content_type,
-            )
-
-        prompt = build_stt_prompt(kb_titles=kb_titles, hint=hint)
-        errors: list[str] = []
-
-        tier1_result: tuple[str, STTTelemetry] | None = None
-        should_escalate = False
-
-        # Tier 1: Groq whisper-large-v3-turbo (ultra-fast primary)
-        if hasattr(self._hub, "call_groq_stt_verbose"):
-            try:
-                raw1 = self._hub.call_groq_stt_verbose(
+            # Backward compatibility for simple fake hubs in unit tests that only define call_groq_stt
+            if not hasattr(self._hub, "call_groq_stt_verbose") and hasattr(self._hub, "call_groq_stt"):
+                txt, tel = self._hub.call_groq_stt(
                     conditioned.audio_bytes,
                     filename=conditioned.filename,
                     content_type=conditioned.content_type,
-                    model="whisper-large-v3-turbo",
-                    language=req_lang,
-                    prompt=prompt,
                 )
-                txt1, tel1, should_escalate, _ = parse_and_filter_whisper_response(
-                    raw1,
-                    engine="groq_whisper_turbo",
-                    requested_language=req_lang,
-                    prompt_used=prompt,
-                    speech_ratio=conditioned.speech_ratio,
-                    fallback_duration_s=conditioned.duration_s,
-                )
-                tier1_result = (txt1, tel1)
-            except Exception as exc:
-                errors.append(f"groq_turbo: {exc}")
-                should_escalate = True
+                sp.set_attributes(engine=tel.engine, escalated=tel.escalated, text_len=len(txt))
+                return txt, tel, conditioned
 
-            # Tier 2: Automatic accuracy escalation to full Groq whisper-large-v3
-            if should_escalate:
+            prompt = build_stt_prompt(kb_titles=kb_titles, hint=hint)
+            errors: list[str] = []
+
+            tier1_result: tuple[str, STTTelemetry] | None = None
+            should_escalate = False
+
+            # Tier 1: Groq whisper-large-v3-turbo (ultra-fast primary)
+            if hasattr(self._hub, "call_groq_stt_verbose"):
                 try:
-                    raw2 = self._hub.call_groq_stt_verbose(
-                        conditioned.audio_bytes,
-                        filename=conditioned.filename,
-                        content_type=conditioned.content_type,
-                        model="whisper-large-v3",
-                        language=req_lang,
-                        prompt=prompt,
-                    )
-                    txt2, tel2, _, _ = parse_and_filter_whisper_response(
-                        raw2,
-                        engine="groq_whisper_large_v3",
-                        requested_language=req_lang,
-                        prompt_used=prompt,
-                        speech_ratio=conditioned.speech_ratio,
-                        fallback_duration_s=conditioned.duration_s,
-                    )
-                    tel2 = tel2.model_copy(update={"escalated": True})
-                    if tier1_result is None:
-                        return txt2, tel2
-                    t1_txt, t1_tel = tier1_result
-                    if _candidate_quality_score(txt2, tel2) >= _candidate_quality_score(t1_txt, t1_tel):
-                        return txt2, tel2
-                    return t1_txt, t1_tel
+                    with trace_span("stt", "tier1_groq_turbo", attributes={"model": "whisper-large-v3-turbo"}) as t1_sp:
+                        raw1 = self._hub.call_groq_stt_verbose(
+                            conditioned.audio_bytes,
+                            filename=conditioned.filename,
+                            content_type=conditioned.content_type,
+                            model="whisper-large-v3-turbo",
+                            language=req_lang,
+                            prompt=prompt,
+                        )
+                        txt1, tel1, should_escalate, esc_reason = parse_and_filter_whisper_response(
+                            raw1,
+                            engine="groq_whisper_turbo",
+                            requested_language=req_lang,
+                            prompt_used=prompt,
+                            speech_ratio=conditioned.speech_ratio,
+                            fallback_duration_s=conditioned.duration_s,
+                        )
+                        t1_sp.set_attributes(
+                            avg_logprob=tel1.avg_logprob,
+                            no_speech_prob=tel1.no_speech_prob,
+                            compression_ratio=tel1.compression_ratio,
+                            filtered_segments=tel1.filtered_segments,
+                            should_escalate=should_escalate,
+                            escalate_reason=esc_reason,
+                            text_len=len(txt1),
+                        )
+                    tier1_result = (txt1, tel1)
                 except Exception as exc:
-                    errors.append(f"groq_v3: {exc}")
-                    if tier1_result is not None:
-                        return tier1_result
-            elif tier1_result is not None:
-                return tier1_result
+                    errors.append(f"groq_turbo: {exc}")
+                    should_escalate = True
+                    log_event("stt", "tier1_failed", level=logging.WARNING, error=str(exc)[:160])
 
-        # Tier 3: Cross-provider free fallback to Cloudflare Workers AI
-        if hasattr(self._hub, "call_cloudflare_stt"):
-            try:
-                raw_cf = self._hub.call_cloudflare_stt(
-                    conditioned.audio_bytes,
-                    language=req_lang,
-                    prompt=prompt,
-                )
-                txt_cf, tel_cf, _, _ = parse_and_filter_whisper_response(
-                    raw_cf,
-                    engine="cloudflare_whisper_turbo",
-                    requested_language=req_lang,
-                    prompt_used=prompt,
-                    speech_ratio=conditioned.speech_ratio,
-                    fallback_duration_s=conditioned.duration_s,
-                )
-                tel_cf = tel_cf.model_copy(update={"escalated": True})
-                return txt_cf, tel_cf
-            except Exception as exc:
-                errors.append(f"cloudflare_stt: {exc}")
+                # Tier 2: Automatic accuracy escalation to full Groq whisper-large-v3
+                if should_escalate:
+                    try:
+                        with trace_span("stt", "tier2_groq_large_v3", attributes={"model": "whisper-large-v3"}) as t2_sp:
+                            raw2 = self._hub.call_groq_stt_verbose(
+                                conditioned.audio_bytes,
+                                filename=conditioned.filename,
+                                content_type=conditioned.content_type,
+                                model="whisper-large-v3",
+                                language=req_lang,
+                                prompt=prompt,
+                            )
+                            txt2, tel2, _, _ = parse_and_filter_whisper_response(
+                                raw2,
+                                engine="groq_whisper_large_v3",
+                                requested_language=req_lang,
+                                prompt_used=prompt,
+                                speech_ratio=conditioned.speech_ratio,
+                                fallback_duration_s=conditioned.duration_s,
+                            )
+                            tel2 = tel2.model_copy(update={"escalated": True})
+                            if tier1_result is None:
+                                winner_txt, winner_tel, won_t2 = txt2, tel2, True
+                            else:
+                                t1_txt, t1_tel = tier1_result
+                                won_t2 = _candidate_quality_score(txt2, tel2) >= _candidate_quality_score(t1_txt, t1_tel)
+                                winner_txt, winner_tel = (txt2, tel2) if won_t2 else (t1_txt, t1_tel)
+                            t2_sp.set_attributes(
+                                won_quality_ranking=won_t2,
+                                avg_logprob=tel2.avg_logprob,
+                                no_speech_prob=tel2.no_speech_prob,
+                                filtered_segments=tel2.filtered_segments,
+                                text_len=len(txt2),
+                            )
+                        sp.set_attributes(
+                            engine=winner_tel.engine,
+                            escalated=winner_tel.escalated,
+                            avg_logprob=winner_tel.avg_logprob,
+                            no_speech_prob=winner_tel.no_speech_prob,
+                            filtered_segments=winner_tel.filtered_segments,
+                            text_len=len(winner_txt),
+                        )
+                        return winner_txt, winner_tel, conditioned
+                    except Exception as exc:
+                        errors.append(f"groq_v3: {exc}")
+                        log_event("stt", "tier2_failed", level=logging.WARNING, error=str(exc)[:160])
+                        if tier1_result is not None:
+                            t1_txt, t1_tel = tier1_result
+                            sp.set_status("fallback")
+                            sp.set_attributes(
+                                engine=t1_tel.engine,
+                                escalated=False,
+                                avg_logprob=t1_tel.avg_logprob,
+                                no_speech_prob=t1_tel.no_speech_prob,
+                                text_len=len(t1_txt),
+                            )
+                            return t1_txt, t1_tel, conditioned
+                elif tier1_result is not None:
+                    t1_txt, t1_tel = tier1_result
+                    sp.set_attributes(
+                        engine=t1_tel.engine,
+                        escalated=False,
+                        avg_logprob=t1_tel.avg_logprob,
+                        no_speech_prob=t1_tel.no_speech_prob,
+                        filtered_segments=t1_tel.filtered_segments,
+                        text_len=len(t1_txt),
+                    )
+                    return t1_txt, t1_tel, conditioned
 
-        raise RuntimeError("; ".join(errors) if errors else "No STT provider available")
+            # Tier 3: Cross-provider free fallback to Cloudflare Workers AI
+            if hasattr(self._hub, "call_cloudflare_stt"):
+                try:
+                    with trace_span(
+                        "stt",
+                        "tier3_cloudflare_fallback",
+                        attributes={"model": "@cf/openai/whisper-large-v3-turbo", "prior_errors": errors},
+                    ) as t3_sp:
+                        t3_sp.set_status("fallback")
+                        raw_cf = self._hub.call_cloudflare_stt(
+                            conditioned.audio_bytes,
+                            language=req_lang,
+                            prompt=prompt,
+                        )
+                        txt_cf, tel_cf, _, _ = parse_and_filter_whisper_response(
+                            raw_cf,
+                            engine="cloudflare_whisper_turbo",
+                            requested_language=req_lang,
+                            prompt_used=prompt,
+                            speech_ratio=conditioned.speech_ratio,
+                            fallback_duration_s=conditioned.duration_s,
+                        )
+                        tel_cf = tel_cf.model_copy(update={"escalated": True})
+                        t3_sp.set_attributes(text_len=len(txt_cf), avg_logprob=tel_cf.avg_logprob)
+                    sp.set_status("fallback")
+                    sp.set_attributes(engine=tel_cf.engine, escalated=True, text_len=len(txt_cf))
+                    return txt_cf, tel_cf, conditioned
+                except Exception as exc:
+                    errors.append(f"cloudflare_stt: {exc}")
+                    log_event("stt", "tier3_failed", level=logging.ERROR, error=str(exc)[:160])
+
+            raise RuntimeError("; ".join(errors) if errors else "No STT provider available")

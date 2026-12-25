@@ -20,6 +20,7 @@ import {
   X,
 } from "@phosphor-icons/react";
 import { transcribeAudio, uploadMedia } from "../../api/client";
+import { optimizeImageForUpload } from "../../lib/imageOptimize";
 import {
   type CaptureTriggerMode,
   type SpeechPhase,
@@ -566,11 +567,18 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
         { id: tempId, previewUrl, uploading: true, name: file.name || "image" },
       ]);
       try {
-        const res = await uploadMedia(file, file.name || "upload.jpg");
+        const optimized = await optimizeImageForUpload(file, file.name || "upload.jpg");
+        const res = await uploadMedia(optimized.blob, optimized.filename);
         setAttachments((prev) =>
           prev.map((a) =>
             a.id === tempId
-              ? { ...a, mediaId: res.media_id, kb: res.raw_kb, uploading: false, error: undefined }
+              ? {
+                  ...a,
+                  mediaId: res.media_id,
+                  kb: res.stored_kb ?? res.raw_kb,
+                  uploading: false,
+                  error: undefined,
+                }
               : a
           )
         );

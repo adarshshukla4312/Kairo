@@ -142,17 +142,22 @@ export const KairoVideoStage = forwardRef<KairoVideoStageHandle, KairoVideoStage
       setFlash(true);
       window.setTimeout(() => setFlash(false), 180);
 
-      const blob = await canvasToBlob(canvas, "image/jpeg", 0.85);
+      let blob = await canvasToBlob(canvas, "image/webp", 0.82);
+      let isWebp = Boolean(blob && blob.type === "image/webp");
+      if (!isWebp) {
+        blob = await canvasToBlob(canvas, "image/jpeg", 0.85);
+        isWebp = false;
+      }
       if (!blob || blob.size < 256) return latestFrameRef.current;
 
       const previewUrl = buildThumbnailDataUrl(canvas);
       try {
-        const res = await uploadMedia(blob, "frame.jpg");
+        const res = await uploadMedia(blob, isWebp ? "frame.webp" : "frame.jpg", { ephemeral: !force });
         lastUploadAtRef.current = performance.now();
         const info: CapturedFrameInfo = {
           mediaId: res.media_id,
           previewUrl,
-          kb: res.raw_kb,
+          kb: res.stored_kb ?? res.raw_kb,
         };
         latestFrameRef.current = info;
         setLatestFrame(info);

@@ -51,6 +51,120 @@ InjectionSource = Literal[
 
 ImageProfile = Literal["none", "small_vision_fast", "small_vision_text", "large_vision_hq"]
 
+SpanStatus = Literal["ok", "error", "skipped", "blocked", "cancelled", "fallback"]
+
+
+class MediaAssetRef(BaseModel):
+    media_id: str
+    sha256: str = ""
+    r2_key: str = ""
+    content_type: str = "image/webp"
+    orig_kb: int = 0
+    stored_kb: int = 0
+    width: int = 0
+    height: int = 0
+    storage: Literal["memory", "disk", "r2"] = "memory"
+    url: str = ""
+
+
+class TraceSpan(BaseModel):
+    span_id: str
+    parent_span_id: str | None = None
+    trace_id: str = ""
+    request_id: str = ""
+    component: str
+    operation: str
+    started_at: str
+    start_offset_ms: float = 0.0
+    duration_ms: float = 0.0
+    status: SpanStatus = "ok"
+    attributes: dict[str, Any] = Field(default_factory=dict)
+    error: str | None = None
+
+
+class ComponentEvent(BaseModel):
+    event_id: str
+    created_at: str
+    request_id: str = ""
+    trace_id: str = ""
+    session_id: str = ""
+    environment: str = "local"
+    run_tag: str = ""
+    component: str
+    operation: str
+    status: SpanStatus = "ok"
+    duration_ms: float = 0.0
+    attributes: dict[str, Any] = Field(default_factory=dict)
+    error: str | None = None
+
+
+class LatencyPercentiles(BaseModel):
+    n: int = 0
+    mean_ms: float = 0.0
+    p50_ms: float = 0.0
+    p95_ms: float = 0.0
+    p99_ms: float = 0.0
+    max_ms: float = 0.0
+    error_count: int = 0
+    fallback_count: int = 0
+    skipped_count: int = 0
+
+
+class SignalDistribution(BaseModel):
+    n: int = 0
+    mean: float = 0.0
+    p50: float = 0.0
+    p95: float = 0.0
+    above_half_rate: float = 0.0
+
+
+class BaselineSnapshot(BaseModel):
+    baseline_id: str
+    name: str
+    created_at: str
+    environment: str
+    run_tag: str = ""
+    router_model: str = ""
+    source: str = "trace_store"
+    filters: dict[str, Any] = Field(default_factory=dict)
+    n_traces: int = 0
+    n_spans: int = 0
+    n_events: int = 0
+    sla_ms: float = 2000.0
+    under_sla_pct: float = 0.0
+    wall_ms: LatencyPercentiles = Field(default_factory=LatencyPercentiles)
+    rates: dict[str, float] = Field(default_factory=dict)
+    cost: dict[str, float] = Field(default_factory=dict)
+    tokens: dict[str, float] = Field(default_factory=dict)
+    plan_distribution: dict[str, int] = Field(default_factory=dict)
+    band_distribution: dict[str, int] = Field(default_factory=dict)
+    stop_reason_distribution: dict[str, int] = Field(default_factory=dict)
+    input_mode_distribution: dict[str, int] = Field(default_factory=dict)
+    confidence: dict[str, float] = Field(default_factory=dict)
+    decision_signals: dict[str, SignalDistribution] = Field(default_factory=dict)
+    complexity_choice_distribution: dict[str, int] = Field(default_factory=dict)
+    stage_latencies: dict[str, LatencyPercentiles] = Field(default_factory=dict)
+    component_event_latencies: dict[str, LatencyPercentiles] = Field(default_factory=dict)
+    model_stats: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    local_component_metrics: dict[str, Any] = Field(default_factory=dict)
+    quality_metrics: dict[str, Any] = Field(default_factory=dict)
+
+
+class BaselineDiff(BaseModel):
+    base_id: str
+    base_name: str
+    candidate_id: str
+    candidate_name: str
+    created_at: str
+    summary_deltas: dict[str, float] = Field(default_factory=dict)
+    stage_latency_deltas_ms: dict[str, dict[str, float]] = Field(default_factory=dict)
+    plan_shift_pct: dict[str, float] = Field(default_factory=dict)
+    signal_mean_deltas: dict[str, float] = Field(default_factory=dict)
+    quality_deltas: dict[str, float] = Field(default_factory=dict)
+    regressions: list[str] = Field(default_factory=list)
+    improvements: list[str] = Field(default_factory=list)
+    passed: bool = True
+
 
 class STTTelemetry(BaseModel):
     avg_logprob: float = -0.15
@@ -62,6 +176,12 @@ class STTTelemetry(BaseModel):
     compression_ratio: float = 1.0
     speech_ratio: float = 1.0
     filtered_segments: int = 0
+    audio_id: str = ""
+    audio_r2_key: str = ""
+    audio_kb: int = 0
+    audio_content_type: str = ""
+    audio_storage: Literal["", "disk", "r2"] = ""
+    audio_url: str = ""
 
 
 class SecurityVerdict(BaseModel):
@@ -188,6 +308,11 @@ class InferRequest(BaseModel):
 class TelemetryTrace(BaseModel):
     trace_id: str
     created_at: str
+    request_id: str = ""
+    session_id: str = ""
+    environment: str = "local"
+    run_tag: str = ""
+    router_model: str = ""
     query: str
     input_mode: InputMode
     policy_mode: PolicyMode
@@ -215,11 +340,14 @@ class TelemetryTrace(BaseModel):
     image_raw_kb: int = 0
     image_sent_kb: int = 0
     image_kb_saved: int = 0
+    media_assets: list[MediaAssetRef] = Field(default_factory=list)
     security: SecurityVerdict
     gates: EmbeddingGateScores
     signals: ControlPlaneSignals
     budget: BudgetEnvelope
+    stt: STTTelemetry | None = None
     calls: list[CallTelemetry] = Field(default_factory=list)
+    spans: list[TraceSpan] = Field(default_factory=list)
     dag_nodes: list[DagNodeState] = Field(default_factory=list)
     citations: list[dict[str, str]] = Field(default_factory=list)
     tool_outputs: dict[str, Any] = Field(default_factory=dict)
