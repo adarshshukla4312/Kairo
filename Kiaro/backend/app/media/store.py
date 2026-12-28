@@ -292,6 +292,7 @@ class MediaStore:
                 max_edge=archive_max_edge,
                 quality=archive_quality,
                 max_bytes=max_upload_bytes,
+                prewarm_vlm=not ephemeral,
             )
             media_id = make_content_media_id(meta["sha256"])
             record = MediaRecord(

@@ -191,6 +191,43 @@ def test_vlm_compression_cache_and_bounded_ram_lru() -> None:
     assert store.get(id3) is not None
 
 
+def test_upload_prewarm_hits_vlm_cache_with_archival_sha256() -> None:
+    import hashlib
+
+    from app.media.compress import _VLM_CACHE
+    from app.telemetry.tracing import RunSpanRecorder, ctx_span_recorder
+
+    clear_vlm_cache_for_tests()
+    raw_big = _make_png(1800, 1200, color=(40, 100, 200))
+    raw_key = (hashlib.sha256(raw_big).hexdigest()[:24], "large_vision_hq")
+
+    # 1. Non-ephemeral optimize warms _VLM_CACHE keyed by archival WebP SHA-256 (NOT raw bytes hash)
+    webp_bytes, meta = optimize_image_for_storage(raw_big, max_edge=1600, quality=82, prewarm_vlm=True)
+    arch_key = (meta["sha256"][:24], "large_vision_hq")
+    assert arch_key in _VLM_CACHE
+    assert raw_key not in _VLM_CACHE
+
+    recorder = RunSpanRecorder(trace_id="tr_prewarm_hit")
+    tok = ctx_span_recorder.set(recorder)
+    try:
+        uri, vlm_meta = compress_image_for_vlm(webp_bytes, "large_vision_hq")
+    finally:
+        ctx_span_recorder.reset(tok)
+    assert uri.startswith("data:image/webp;base64,")
+    assert vlm_meta["raw_kb"] == max(1, round(len(webp_bytes) / 1024))
+    assert recorder.spans()[-1].attributes["cache_hit"] is True
+
+    # 2. Ephemeral live camera frame skips pre-warming to avoid LRU thrashing
+    clear_vlm_cache_for_tests()
+    store = MediaStore(max_bytes=5 * 1024 * 1024, max_items=32)
+    eph_rec = store.put_with_meta(raw_big, ephemeral=True)
+    assert (eph_rec.sha256[:24], "large_vision_hq") not in _VLM_CACHE
+
+    # 3. Normal upload warms cache under archival SHA-256
+    norm_rec = store.put_with_meta(raw_big, ephemeral=False)
+    assert (norm_rec.sha256[:24], "large_vision_hq") in _VLM_CACHE
+
+
 def test_hybrid_r2_dedup_deferred_live_frame_cold_read_and_outage(tmp_path: Path) -> None:
     fake_r2 = FakeR2Client()
     disk = LocalDiskMediaCache(tmp_path / "disk_cache", max_bytes=10 * 1024 * 1024)
