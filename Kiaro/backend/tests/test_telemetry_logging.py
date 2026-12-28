@@ -47,22 +47,40 @@ def test_secret_redaction_and_content_hashing(tmp_path: Path) -> None:
     raw = {
         "api_key": "super_secret_123",
         "authorization": "Bearer abc.def.ghi",
-        "nested": {"token": "tok_xyz", "note": "key gsk_1234567890abcdef and sk-9876543210fedcba"},
+        "dg_auth": "Token 0123456789abcdef0123456789abcdef",
+        "cloudflare_api_token": "cf_secret_tok_999",
+        "access_token": "at_secret_999",
+        "prompt_tokens_secret": "must_redact",
+        "nested": {
+            "token": "tok_xyz",
+            "note": "key gsk_1234567890abcdef and sk-9876543210fedcba and fc-1234567890abcdef1234",
+        },
         "image_uri": "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD==",
         "prompt_tokens": 120,
         "max_completion_tokens": 560,
+        "tokens_per_sec": 796.8,
+        "avg_tokens_per_sec": 412.5,
+        "token_count": 300,
     }
     clean = redact_dict(raw)
     assert clean["api_key"] == "[REDACTED]"
     assert clean["authorization"] == "[REDACTED]"
+    assert "[REDACTED_SECRET]" in clean["dg_auth"]
+    assert clean["cloudflare_api_token"] == "[REDACTED]"
+    assert clean["access_token"] == "[REDACTED]"
+    assert clean["prompt_tokens_secret"] == "[REDACTED]"
     assert clean["nested"]["token"] == "[REDACTED]"
     assert "gsk_" not in clean["nested"]["note"]
     assert "sk-" not in clean["nested"]["note"]
+    assert "fc-" not in clean["nested"]["note"]
     assert "base64," not in clean["image_uri"]
     assert "[DATA_URI len=" in clean["image_uri"]
-    # Numeric token counts must NOT be redacted!
+    # Numeric token counts & throughput metrics must NOT be redacted!
     assert clean["prompt_tokens"] == 120
     assert clean["max_completion_tokens"] == 560
+    assert clean["tokens_per_sec"] == 796.8
+    assert clean["avg_tokens_per_sec"] == 412.5
+    assert clean["token_count"] == 300
 
     cfg = Settings(
         kairo_env="local",

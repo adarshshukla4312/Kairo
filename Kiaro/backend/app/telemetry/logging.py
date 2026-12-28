@@ -39,14 +39,29 @@ _SENSITIVE_KEY_SUBSTRINGS = (
 )
 
 _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"Bearer\s+[A-Za-z0-9._\-]+", re.IGNORECASE),
+    re.compile(r"(?:Bearer|Token)\s+[A-Za-z0-9._\-]{8,}", re.IGNORECASE),
     re.compile(r"AWS4-HMAC-SHA256\s+Credential=[^\s\"',]+(?:,\s*SignedHeaders=[^\s\"',]+)?(?:,\s*Signature=[0-9a-fA-F]+)?", re.IGNORECASE),
     re.compile(r"X-Amz-Signature=[0-9a-fA-F]+", re.IGNORECASE),
     re.compile(r"X-Amz-Credential=[^&\s\"']+", re.IGNORECASE),
     re.compile(r"\bgsk_[A-Za-z0-9_\-]{10,}"),
     re.compile(r"\bsk-[A-Za-z0-9_\-]{10,}"),
+    re.compile(r"\bfc-[A-Za-z0-9]{16,}"),
     re.compile(r"\btvly-[A-Za-z0-9_\-]{8,}"),
     re.compile(r"\bhf_[A-Za-z0-9_\-]{10,}"),
+    re.compile(r"\blsv2_[A-Za-z0-9_\-]{10,}"),
+)
+
+_SAFE_TOKEN_TELEMETRY_RE = re.compile(
+    r"(?:^|_)(?:"
+    r"tokens_per_sec(?:ond)?|"
+    r"token_count|"
+    r"tokens_delta|"
+    r"tokens_used|"
+    r"token_budget|"
+    r"avg_tokens|"
+    r"(?:prompt|completion|max_completion|max|total|reasoning|input|output|cached)_tokens?|"
+    r"(?:input|output|prompt|completion)_token_details"
+    r")$"
 )
 
 _DATA_URI_RE = re.compile(r"data:image/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+")
@@ -104,22 +119,12 @@ def _scrub_string(value: str) -> str:
 def _is_sensitive_key(key: str) -> bool:
     low = key.lower()
     if any(tok in low for tok in _SENSITIVE_KEY_SUBSTRINGS):
-        # Allow pure numeric token counts / boolean configuration flags (e.g. prompt_tokens, max_tokens).
-        if low.endswith(
-            (
-                "_tokens",
-                "_token_count",
-                "total_tokens",
-                "reasoning_tokens",
-                "prompt_tokens",
-                "completion_tokens",
-                "max_completion_tokens",
-                "max_tokens",
-                "tokens_delta",
-                "avg_tokens",
-            )
+        # Fail closed on credential tokens while keeping explicit numeric token telemetry unredacted.
+        if "token" in low and not any(
+            bad in low for bad in ("api_key", "apikey", "access_key", "signature", "secret", "password", "passwd", "authorization", "cookie", "credential", "private_key")
         ):
-            return False
+            if _SAFE_TOKEN_TELEMETRY_RE.search(low):
+                return False
         return True
     return False
 
