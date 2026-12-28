@@ -55,13 +55,13 @@ def _build_baseline_trace(
 ) -> TelemetryTrace:
     prefetch = prefetch or {}
     web_res = web_res or []
-    llm_usd = sum(c.equiv_usd for c in calls if c.provider in ("groq", "openrouter") and c.role != "security_guard")
-    router_usd = sum(c.equiv_usd for c in calls if c.provider == "cloudflare")
-    search_usd = sum(c.equiv_usd for c in calls if c.provider == "tavily")
+    llm_usd = sum(c.equiv_usd for c in calls if c.provider in ("groq", "sarvam", "openrouter") and c.role != "security_guard")
+    router_usd = sum(c.equiv_usd for c in calls if c.provider in ("cloudflare", "nace_drex") or c.role == "router")
+    search_usd = sum(c.equiv_usd for c in calls if c.provider in ("tavily", "firecrawl") or c.role == "web_search")
     tot_usd = sum(c.equiv_usd for c in calls)
     tot_tok = sum(c.prompt_tokens + c.completion_tokens for c in calls)
     r_tok = sum(c.reasoning_tokens for c in calls)
-    llm_n = sum(1 for c in calls if c.provider in ("groq", "openrouter") and c.role != "security_guard")
+    llm_n = sum(1 for c in calls if c.provider in ("groq", "sarvam", "openrouter") and c.role != "security_guard")
 
     primary_tel = next((c for c in calls if c.role == "primary"), None)
     r_ratio = (primary_tel.reasoning_tokens / max(primary_tel.completion_tokens, 1)) if primary_tel else 0.0

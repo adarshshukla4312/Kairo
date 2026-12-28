@@ -135,12 +135,25 @@ class LocalGateBundle:
             return loaded
 
     def evaluate(self, query: str, stt: STTTelemetry | None = None) -> EmbeddingGateScores:
-        with trace_span("routing.gates", "evaluate", level=logging.DEBUG) as sp:
+        with trace_span(
+            "routing.gates",
+            "evaluate",
+            level=logging.DEBUG,
+            inputs={
+                "query": query[:500],
+                "simple_threshold": self._simple_thresh,
+                "web_threshold": self._web_thresh,
+                "has_stt": stt is not None,
+                "stt_avg_logprob": stt.avg_logprob if stt is not None else None,
+                "stt_no_speech_prob": stt.no_speech_prob if stt is not None else None,
+            },
+        ) as sp:
             s_ok = self._simple.is_available()
             w_ok = self._web.is_available()
             if not (s_ok and w_ok):
                 sp.set_status("skipped")
                 sp.set_attributes(gates_loaded=False, simple_loaded=s_ok, web_loaded=w_ok)
+                sp.set_outputs(gates_loaded=False, simple_loaded=s_ok, web_loaded=w_ok)
                 return EmbeddingGateScores(gates_loaded=False)
 
             f_s = submit_traced(self._pool, self._simple.predict_positive_prob, query)
@@ -152,16 +165,18 @@ class LocalGateBundle:
             simple_passed = (p_simple >= self._simple_thresh) and (p_web < 0.15) and (veto is None)
             web_triggered = p_web >= self._web_thresh
 
-            sp.set_attributes(
-                p_simple=p_simple,
-                p_web=p_web,
-                simple_latency_ms=lat_s,
-                web_latency_ms=lat_w,
-                simple_passed=simple_passed,
-                web_triggered=web_triggered,
-                safety_veto_reason=veto or "",
-                gates_loaded=True,
-            )
+            out = {
+                "p_simple": p_simple,
+                "p_web": p_web,
+                "simple_latency_ms": lat_s,
+                "web_latency_ms": lat_w,
+                "simple_passed": simple_passed,
+                "web_triggered": web_triggered,
+                "safety_veto_reason": veto or "",
+                "gates_loaded": True,
+            }
+            sp.set_attributes(**out)
+            sp.set_outputs(**out)
 
             return EmbeddingGateScores(
                 p_simple=p_simple,

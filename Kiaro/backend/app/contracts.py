@@ -75,10 +75,14 @@ class TraceSpan(BaseModel):
     component: str
     operation: str
     started_at: str
+    ended_at: str = ""
     start_offset_ms: float = 0.0
     duration_ms: float = 0.0
     status: SpanStatus = "ok"
     attributes: dict[str, Any] = Field(default_factory=dict)
+    inputs: dict[str, Any] = Field(default_factory=dict)
+    outputs: dict[str, Any] = Field(default_factory=dict)
+    events: list[dict[str, Any]] = Field(default_factory=list)
     error: str | None = None
 
 
@@ -264,6 +268,7 @@ class CallTelemetry(BaseModel):
     model: str
     role: str
     wall_ms: float
+    total_attempt_wall_ms: float = 0.0
     queue_ms: float = 0.0
     completion_ms: float = 0.0
     prompt_tokens: int = 0
@@ -275,6 +280,10 @@ class CallTelemetry(BaseModel):
     finish_reason: str = "stop"
     error: str = ""
     retries_429: int = 0
+    span_id: str = ""
+    temperature: float | None = None
+    max_tokens: int | None = None
+    reasoning_effort: str | None = None
 
 
 class CostBreakdown(BaseModel):

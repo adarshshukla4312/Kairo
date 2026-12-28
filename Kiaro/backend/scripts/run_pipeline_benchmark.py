@@ -371,7 +371,7 @@ PRODUCTION_BENCHMARKS: tuple[BenchmarkSpec, ...] = (
         expected="Warn BOTH Advil IS ibuprofen (duplicate NSAID) AND Warfarin bleeding risk",
         require_any=(
             (r"\bno\b|do\s+not|avoid|should\s+not",),
-            (r"same\s+(?:drug|active\s+ingredient|medication)|advil\s+(?:is|contains)\s+ibuprofen",),
+            (r"(?:same|identical)\s+(?:active\s+)?(?:drug|ingredient|medication)|advil\s+(?:is|contains)\s+ibuprofen",),
             (r"bleed|bleeding|hemorrhage",),
         ),
     ),

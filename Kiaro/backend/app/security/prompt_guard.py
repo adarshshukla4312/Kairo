@@ -207,10 +207,22 @@ class CompositePromptGuard:
         )
 
     def inspect_input(self, text: str, source: InjectionSource = "direct_text") -> SecurityVerdict:
-        with trace_span("security", "inspect_input", attributes={"source": source, "text_len": len(text or "")}) as sp:
+        with trace_span(
+            "security",
+            "inspect_input",
+            attributes={"source": source, "text_len": len(text or "")},
+            inputs={
+                "source": source,
+                "text_len": len(text or ""),
+                "text_preview": (text or "")[:300],
+                "block_threshold": self._block_threshold,
+                "borderline_threshold": self._borderline_threshold,
+            },
+        ) as sp:
             if not text.strip():
                 sp.set_status("skipped")
                 sp.set_attributes(engine="none", status_label="benign")
+                sp.set_outputs(engine="none", verdict_status="benign", malicious_prob=0.0, terminate_immediately=False)
                 return SecurityVerdict(source=source, engine="none")
 
             fallback_used = False
@@ -218,19 +230,23 @@ class CompositePromptGuard:
                 try:
                     p_mal, windows, latency_ms = self._local.score_text(text)
                     verdict = self._build_verdict(p_mal, windows, latency_ms, source, "local_onnx_prompt_guard_22m")
-                    sp.set_attributes(
-                        engine=verdict.engine,
-                        verdict_status=verdict.status,
-                        malicious_prob=verdict.malicious_prob,
-                        windows_scanned=windows,
-                        terminate_immediately=verdict.terminate_immediately,
-                        fallback_used=False,
-                    )
+                    out = {
+                        "engine": verdict.engine,
+                        "verdict_status": verdict.status,
+                        "malicious_prob": verdict.malicious_prob,
+                        "benign_prob": verdict.benign_prob,
+                        "windows_scanned": windows,
+                        "terminate_immediately": verdict.terminate_immediately,
+                        "fallback_used": False,
+                    }
+                    sp.set_attributes(**out)
+                    sp.set_outputs(**out)
                     if verdict.terminate_immediately:
                         sp.set_status("blocked")
                     return verdict
                 except Exception as exc:
                     fallback_used = True
+                    sp.add_event("local_fallback_to_remote", error=f"{type(exc).__name__}: {exc}"[:160])
                     log_event(
                         "security",
                         "local_fallback_to_remote",
@@ -243,17 +259,21 @@ class CompositePromptGuard:
                 try:
                     p_mal, windows, latency_ms = self._remote.score_text(text)
                     verdict = self._build_verdict(p_mal, windows, latency_ms, source, "groq_prompt_guard_22m")
-                    sp.set_attributes(
-                        engine=verdict.engine,
-                        verdict_status=verdict.status,
-                        malicious_prob=verdict.malicious_prob,
-                        windows_scanned=windows,
-                        terminate_immediately=verdict.terminate_immediately,
-                        fallback_used=True,
-                    )
+                    out = {
+                        "engine": verdict.engine,
+                        "verdict_status": verdict.status,
+                        "malicious_prob": verdict.malicious_prob,
+                        "benign_prob": verdict.benign_prob,
+                        "windows_scanned": windows,
+                        "terminate_immediately": verdict.terminate_immediately,
+                        "fallback_used": True,
+                    }
+                    sp.set_attributes(**out)
+                    sp.set_outputs(**out)
                     sp.set_status("blocked" if verdict.terminate_immediately else ("fallback" if fallback_used else "ok"))
                     return verdict
                 except Exception as exc:
+                    sp.add_event("remote_guard_failed", error=f"{type(exc).__name__}: {exc}"[:160])
                     log_event(
                         "security",
                         "remote_guard_failed",
@@ -264,6 +284,7 @@ class CompositePromptGuard:
 
             sp.set_status("fallback")
             sp.set_attributes(engine="unavailable", verdict_status="skipped_unavailable", fallback_used=fallback_used)
+            sp.set_outputs(engine="unavailable", verdict_status="skipped_unavailable", fallback_used=fallback_used)
             return SecurityVerdict(status="skipped_unavailable", source=source, engine="unavailable")
 
     def inspect_external_snippets(
@@ -272,14 +293,27 @@ class CompositePromptGuard:
         source: Literal["indirect_web_search", "indirect_kb_retrieval", "indirect_vision_ocr"],
     ) -> SecurityVerdict:
         clean = [s for s in snippets if s and s.strip()]
+        op_name = {
+            "indirect_web_search": "inspect_web_snippets",
+            "indirect_kb_retrieval": "inspect_kb_snippets",
+            "indirect_vision_ocr": "inspect_vision_snippets",
+        }.get(source, "inspect_external_snippets")
         with trace_span(
             "security",
-            "inspect_external_snippets",
+            op_name,
             attributes={"source": source, "snippet_count": len(clean)},
+            inputs={
+                "source": source,
+                "snippet_count": len(clean),
+                "snippet_previews": [s[:180] for s in clean[:4]],
+                "block_threshold": self._block_threshold,
+                "borderline_threshold": self._borderline_threshold,
+            },
         ) as sp:
             if not clean:
                 sp.set_status("skipped")
                 sp.set_attributes(engine="none", verdict_status="benign")
+                sp.set_outputs(engine="none", verdict_status="benign", malicious_prob=0.0, terminate_immediately=False)
                 return SecurityVerdict(source=source, engine="none")
 
             fallback_used = False
@@ -287,19 +321,23 @@ class CompositePromptGuard:
                 try:
                     p_mal, windows, latency_ms = self._local.score_batch(clean)
                     verdict = self._build_verdict(p_mal, windows, latency_ms, source, "local_onnx_prompt_guard_22m")
-                    sp.set_attributes(
-                        engine=verdict.engine,
-                        verdict_status=verdict.status,
-                        malicious_prob=verdict.malicious_prob,
-                        windows_scanned=windows,
-                        terminate_immediately=verdict.terminate_immediately,
-                        fallback_used=False,
-                    )
+                    out = {
+                        "engine": verdict.engine,
+                        "verdict_status": verdict.status,
+                        "malicious_prob": verdict.malicious_prob,
+                        "benign_prob": verdict.benign_prob,
+                        "windows_scanned": windows,
+                        "terminate_immediately": verdict.terminate_immediately,
+                        "fallback_used": False,
+                    }
+                    sp.set_attributes(**out)
+                    sp.set_outputs(**out)
                     if verdict.terminate_immediately:
                         sp.set_status("blocked")
                     return verdict
                 except Exception as exc:
                     fallback_used = True
+                    sp.add_event("local_fallback_to_remote", error=f"{type(exc).__name__}: {exc}"[:160])
                     log_event(
                         "security",
                         "local_fallback_to_remote",
@@ -312,17 +350,21 @@ class CompositePromptGuard:
                 try:
                     p_mal, windows, latency_ms = self._remote.score_batch(clean)
                     verdict = self._build_verdict(p_mal, windows, latency_ms, source, "groq_prompt_guard_22m")
-                    sp.set_attributes(
-                        engine=verdict.engine,
-                        verdict_status=verdict.status,
-                        malicious_prob=verdict.malicious_prob,
-                        windows_scanned=windows,
-                        terminate_immediately=verdict.terminate_immediately,
-                        fallback_used=True,
-                    )
+                    out = {
+                        "engine": verdict.engine,
+                        "verdict_status": verdict.status,
+                        "malicious_prob": verdict.malicious_prob,
+                        "benign_prob": verdict.benign_prob,
+                        "windows_scanned": windows,
+                        "terminate_immediately": verdict.terminate_immediately,
+                        "fallback_used": True,
+                    }
+                    sp.set_attributes(**out)
+                    sp.set_outputs(**out)
                     sp.set_status("blocked" if verdict.terminate_immediately else ("fallback" if fallback_used else "ok"))
                     return verdict
                 except Exception as exc:
+                    sp.add_event("remote_guard_failed", error=f"{type(exc).__name__}: {exc}"[:160])
                     log_event(
                         "security",
                         "remote_guard_failed",
@@ -333,4 +375,5 @@ class CompositePromptGuard:
 
             sp.set_status("fallback")
             sp.set_attributes(engine="unavailable", verdict_status="skipped_unavailable", fallback_used=fallback_used)
+            sp.set_outputs(engine="unavailable", verdict_status="skipped_unavailable", fallback_used=fallback_used)
             return SecurityVerdict(status="skipped_unavailable", source=source, engine="unavailable")

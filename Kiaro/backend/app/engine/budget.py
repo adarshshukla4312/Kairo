@@ -25,7 +25,33 @@ def solve_budget(
     sla_ms: float = 2000.0,
 ) -> BudgetEnvelope:
     """Allocate model tier, token headroom, tail-hedge timing, and verification plan."""
-    with trace_span("budget", "solve_budget", attributes={"policy_mode": policy_mode.value, "sla_rem_ms": round(sla_rem_ms, 1)}) as sp:
+    with trace_span(
+        "budget",
+        "solve_budget",
+        attributes={"policy_mode": policy_mode.value, "sla_rem_ms": round(sla_rem_ms, 1)},
+        inputs={
+            "policy_mode": policy_mode.value,
+            "sla_ms": sla_ms,
+            "sla_rem_ms": round(sla_rem_ms, 1),
+            "has_web_results": has_web_results,
+            "has_calc": has_calc,
+            "is_voi_clarify": is_voi_clarify,
+            "wants_vision": wants_vision,
+            "has_captured_frame": has_captured_frame,
+            "signals": {
+                "high_risk": round(signals.high_risk, 4),
+                "irreducible_ambiguity": round(signals.irreducible_ambiguity, 4),
+                "needs_calc": round(signals.needs_calc, 4),
+                "needs_web": round(signals.needs_web, 4),
+                "needs_kb": round(signals.needs_kb, 4),
+                "trap_risk": round(signals.trap_risk, 4),
+                "complexity_score": round(signals.complexity_score, 4),
+                "router_entropy": round(signals.router_entropy, 4),
+                "vision_route": signals.vision_route,
+                "skipped_clef": signals.skipped_clef,
+            },
+        },
+    ) as sp:
         env = _solve_budget_inner(
             query=query,
             signals=signals,
@@ -38,17 +64,19 @@ def solve_budget(
             has_captured_frame=has_captured_frame,
             sla_ms=sla_ms,
         )
-        sp.set_attributes(
-            plan=env.plan.value,
-            band=env.band,
-            max_completion_tokens=env.max_completion_tokens,
-            reasoning_effort=env.reasoning_effort,
-            hedge_after_ms=env.hedge_after_ms,
-            verify_enabled=env.verify_enabled,
-            cross_provider_verify=env.cross_provider_verify,
-            image_profile=env.image_profile,
-            reason=env.reason,
-        )
+        out = {
+            "plan": env.plan.value,
+            "band": env.band,
+            "max_completion_tokens": env.max_completion_tokens,
+            "reasoning_effort": env.reasoning_effort,
+            "hedge_after_ms": env.hedge_after_ms,
+            "verify_enabled": env.verify_enabled,
+            "cross_provider_verify": env.cross_provider_verify,
+            "image_profile": env.image_profile,
+            "reason": env.reason,
+        }
+        sp.set_attributes(**out)
+        sp.set_outputs(**out)
         return env
 
 

@@ -76,10 +76,28 @@ class Settings(BaseSettings):
     cloudflare_account_id: str = Field(default="")
     cloudflare_api_token: str = Field(default="")
     tavily_api_key: str = Field(default="")
+    sarvam_api_key: str = Field(default="")
+    nace_api_key: str = Field(default="")
+    deepgram_api_key: str = Field(default="")
+    firecrawl_api_key: str = Field(default="")
     hf_token: str = Field(default="")
 
-    verifier_model: str = Field(default="deepseek/deepseek-v4.1-flash-1017")
-    large_vision_model: str = Field(default="deepseek/deepseek-v4-flash-vision-exp")
+    decision_provider: Literal["cf_clef", "drex", "sarvam_clef"] = Field(default="cf_clef")
+    llm_primary_provider: Literal["groq", "sarvam"] = Field(default="groq")
+    sarvam_base_url: str = Field(default="https://api.sarvam.ai/v2")
+    sarvam_fast_model: str = Field(default="sarvam-105b-conversations")
+    sarvam_reason_model: str = Field(default="deepseekv4.1-flash-1017-interactive")
+    sarvam_vision_model: str = Field(default="deepseekv4.1-flash-1214")
+    nace_base_url: str = Field(default="https://drex.nace.ai")
+    drex_model: str = Field(default="drex-max-v2.5")
+    deepgram_base_url: str = Field(default="https://api.deepgram.com")
+    deepgram_stt_model: str = Field(default="nova-3")
+    firecrawl_base_url: str = Field(default="https://api.firecrawl.dev")
+    firecrawl_rpm_limit: int = Field(default=18)
+    web_search_provider: Literal["auto", "firecrawl", "tavily"] = Field(default="auto")
+
+    verifier_model: str = Field(default="sarvam-105b-conversations")
+    large_vision_model: str = Field(default="deepseekv4.1-flash-1214")
     compare_large_model: str = Field(default="deepseek/deepseek-chat-v3-0324")
 
     sla_ms: float = Field(default=2000.0)
@@ -137,6 +155,16 @@ class Settings(BaseSettings):
     kairo_archive_d1_threshold_mb: float = Field(default=325.0)
     kairo_archive_r2_threshold_gb: float = Field(default=6.5)
     kairo_archive_cadence_days: int = Field(default=7)
+
+    langsmith_tracing: bool = Field(default=False)
+    langsmith_api_key: str = Field(default="")
+    langsmith_agent_id: str = Field(default="")
+    langsmith_project: str = Field(default="kairo-orchestrator")
+    langsmith_endpoint: str = Field(default="https://api.smith.langchain.com")
+    langsmith_workspace_id: str = Field(default="")
+    kairo_langsmith_scrub_content: bool = Field(default=False)
+    kairo_langsmith_sync_write: bool = Field(default=False)
+    kairo_langsmith_timeout_s: float = Field(default=8.0)
 
     @property
     def resolved_env(self) -> str:
@@ -242,6 +270,21 @@ class Settings(BaseSettings):
     @property
     def should_save_audio(self) -> bool:
         return bool(self.kairo_save_audio and not self.kairo_log_redact_content)
+
+    @property
+    def resolved_langsmith_api_key(self) -> str:
+        key = self.langsmith_api_key.strip()
+        if key and "your_" not in key.lower():
+            return key
+        return ""
+
+    @property
+    def langsmith_enabled(self) -> bool:
+        return bool(self.langsmith_tracing and self.resolved_langsmith_api_key)
+
+    @property
+    def langsmith_scrub_enabled(self) -> bool:
+        return bool(self.kairo_langsmith_scrub_content or self.kairo_log_redact_content)
 
 
 @lru_cache(maxsize=1)

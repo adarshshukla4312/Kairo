@@ -100,12 +100,14 @@ LOCAL_KB: list[dict[str, Any]] = [
     },
     {
         "id": "kb_kairo_arch",
-        "title": "KAIRO-SPEC v4 System Overview",
-        "tags": ["kairo", "kairo-spec", "clef", "routing", "onnx", "architecture"],
+        "title": "KAIRO-SPEC v5 System Overview",
+        "tags": ["kairo", "kairo-spec", "clef", "drex", "routing", "onnx", "sarvam", "groq", "deepgram", "firecrawl", "architecture"],
         "text": (
             "KAIRO is a sub-2-second adaptive multimodal AI orchestrator combining local INT8 ONNX embedding gates "
-            "(~20 ms), Prompt Guard 2 22M air-gap defense, Cloudflare Clef-Omni 7-signal routing, 3D VoI SLA budgeting, and "
-            "zero-sycophancy parallel cross-family verification."
+            "(~20 ms), Prompt Guard 2 22M air-gap defense, Cloudflare Clef-Omni (or Nace Drex) 7-signal routing, "
+            "Groq primary LLMs (Qwen 3.8 27B / GPT-OSS 120B) with instant Sarvam AI failover (Sarvam 105B Conversations / "
+            "DeepSeek V4.1 Flash 1017), Sarvam DeepSeek V4.1 Flash 1214 Vision, Deepgram Nova-3 live STT, "
+            "Firecrawl Instant search with Tavily fallback, and parallel cross-family verification."
         ),
     },
     {
@@ -320,7 +322,13 @@ def search_local_kb(
 
 def speculative_local_prefetch(query: str, *, include_kb: bool = False) -> dict[str, Any]:
     """Run <3 ms arithmetic, unit conversions, and UTC timestamp capture."""
-    with trace_span("tools", "speculative_prefetch", level=logging.DEBUG, attributes={"include_kb": include_kb}) as sp:
+    with trace_span(
+        "tools",
+        "speculative_prefetch",
+        level=logging.DEBUG,
+        attributes={"include_kb": include_kb},
+        inputs={"query": (query or "")[:500], "include_kb": include_kb},
+    ) as sp:
         q_low = query.lower()
         now_str = datetime.now(timezone.utc).strftime("%A, %B %d, %Y %H:%M UTC")
         out: dict[str, Any] = {
@@ -379,5 +387,12 @@ def speculative_local_prefetch(query: str, *, include_kb: bool = False) -> dict[
             unit_hits_count=len(out["unit_hits"]),
             kb_hits_count=len(out["kb_hits"]),
             recency_signal=out["recency_signal"],
+        )
+        sp.set_outputs(
+            calc_hits=out["calc_hits"],
+            unit_hits=out["unit_hits"],
+            kb_hits_count=len(out["kb_hits"]),
+            recency_signal=out["recency_signal"],
+            utc_now=now_str,
         )
         return out

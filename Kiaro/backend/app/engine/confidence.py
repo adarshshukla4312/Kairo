@@ -173,11 +173,29 @@ def evaluate_confidence_gate(
     sla_rem_ms: float = 0.0,
     can_escalate: bool = False,
     min_escalate_sla_ms: float = 320.0,
+    gate_stage: str = "confidence_gate",
 ) -> ConfidenceGateDecision:
     """Decide whether to accept, escalate, or safely abstain based on calibrated confidence."""
+    op_name = gate_stage.strip() or "confidence_gate"
+    in_payload = {
+        "gate_stage": op_name,
+        "calibrated": conf.calibrated,
+        "raw_heuristic": conf.raw_heuristic,
+        "threshold": conf.threshold,
+        "logit_z": conf.logit_z,
+        "factors": conf.factors,
+        "contributions": conf.contributions,
+        "penalties": conf.penalties,
+        "high_risk": round(high_risk, 4),
+        "call_ok": call_ok,
+        "answer_len": len((answer or "").strip()),
+        "can_escalate": can_escalate,
+        "sla_rem_ms": round(sla_rem_ms, 1),
+        "min_escalate_sla_ms": round(min_escalate_sla_ms, 1),
+    }
     with trace_span(
         "confidence",
-        "confidence_gate",
+        op_name,
         attributes={
             "calibrated": conf.calibrated,
             "raw_heuristic": conf.raw_heuristic,
@@ -186,6 +204,7 @@ def evaluate_confidence_gate(
             "can_escalate": can_escalate,
             "sla_rem_ms": round(sla_rem_ms, 1),
         },
+        inputs=in_payload,
     ) as sp:
         clean_ans = (answer or "").strip()
         if not call_ok or len(clean_ans) < 3:
@@ -207,4 +226,5 @@ def evaluate_confidence_gate(
             else:
                 dec = ConfidenceGateDecision(action="accept", reason="best_available_within_sla")
         sp.set_attributes(action=dec.action, reason=dec.reason)
+        sp.set_outputs(action=dec.action, reason=dec.reason)
         return dec

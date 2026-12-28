@@ -61,6 +61,12 @@ _SUBTLE_DEICTIC_RE = re.compile(
 )
 
 
+def is_high_risk_query(text: str) -> bool:
+    """Return True if query contains high-risk safety/medical/legal terms (never masked by length/math)."""
+    clean = re.sub(r"\s+", " ", text or "").strip()
+    return bool(clean and _HIGH_RISK_RE.search(clean))
+
+
 def check_simple_safety_veto(text: str, stt: STTTelemetry | None = None) -> str | None:
     """Return veto reason string if query must NOT skip Clef, else None."""
     clean = re.sub(r"\s+", " ", text).strip()
