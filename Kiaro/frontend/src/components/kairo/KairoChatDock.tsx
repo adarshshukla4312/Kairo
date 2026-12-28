@@ -23,6 +23,12 @@ import { transcribeAudio, uploadMedia } from "../../api/client";
 import { optimizeImageForUpload } from "../../lib/imageOptimize";
 import { KairoLiveTranscriber, type LiveTranscriberStatus } from "../../lib/liveTranscriber";
 import {
+  checkCapturePermissions,
+  preflightMediaAccess,
+  queryMediaPermission,
+  stopMediaStream,
+} from "../../lib/mediaPermissions";
+import {
   type CaptureTriggerMode,
   type SpeechPhase,
   VoiceCaptureController,
@@ -202,6 +208,8 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
   const [liveSttStatus, setLiveSttStatus] = useState<LiveTranscriberStatus>("connecting");
   const [handoffTranscript, setHandoffTranscript] = useState("");
   const [voiceNotice, setVoiceNotice] = useState<string | null>(null);
+  const [requestingPerm, setRequestingPerm] = useState<"none" | "mic" | "cam_mic">("none");
+  const [camStream, setCamStream] = useState<MediaStream | null>(null);
   const [attachments, setAttachments] = useState<AttachedImage[]>([]);
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
   const [mobileOrbFirst, setMobileOrbFirst] = useState(
@@ -222,9 +230,12 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
 
   // Synchronous capture refs prevent Hold-Space race conditions & stale closures
   const captureActiveRef = useRef(false);
+  const awaitingPermissionRef = useRef(false);
+  const releasedDuringPermissionRef = useRef(false);
   const captureTokenRef = useRef(0);
   const captureTriggerRef = useRef<CaptureTriggerMode>("handsfree");
   const listeningModeRef = useRef<"none" | "voice" | "video">("none");
+  const camStreamRef = useRef<MediaStream | null>(null);
   const isTranscribingRef = useRef(false);
   const isRunningRef = useRef(isRunning);
   const videoArmedRef = useRef(videoArmed);
@@ -296,6 +307,8 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
       if (noticeTimerRef.current) window.clearTimeout(noticeTimerRef.current);
       sttAbortRef.current?.abort();
       liveTranscriberRef.current?.stop();
+      stopMediaStream(camStreamRef.current);
+      camStreamRef.current = null;
       captureCtrlRef.current?.dispose();
     };
   }, []);
@@ -304,11 +317,47 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
     capturedFrameRef.current = frame;
   }, []);
 
+  const handleToggleVideoArmed = useCallback(async () => {
+    if (videoArmedRef.current) {
+      setVideoArmed(false);
+      return;
+    }
+    const camPerm = await queryMediaPermission("camera");
+    if (camPerm === "unsupported") {
+      showNotice("Camera requires HTTPS or localhost");
+      return;
+    }
+    if (camPerm === "denied") {
+      showNotice("Camera is blocked — allow camera access in browser site settings");
+      return;
+    }
+    setVideoArmed(true);
+  }, [showNotice]);
+
   const stopVoiceCapture = async (
     submitResult: boolean,
-    reason: "manual" | "auto_silence" | "auto_timeout" | "auto_max" = "manual"
+    reason: "manual" | "auto_silence" | "auto_timeout" | "auto_max" | "escape" = "manual"
   ) => {
     if (!captureActiveRef.current) return;
+
+    // Keep the permission dialog alive when focus/pointer drops mid-prompt (user tapping "Allow").
+    // Only explicit Escape cancels an in-flight permission prompt.
+    if (awaitingPermissionRef.current) {
+      if (reason === "escape") {
+        captureTokenRef.current += 1;
+        awaitingPermissionRef.current = false;
+        releasedDuringPermissionRef.current = false;
+        captureActiveRef.current = false;
+        setRequestingPerm("none");
+        stopMediaStream(camStreamRef.current);
+        camStreamRef.current = null;
+        setCamStream(null);
+      } else if (submitResult) {
+        releasedDuringPermissionRef.current = true;
+      }
+      return;
+    }
+
     captureActiveRef.current = false;
     captureTokenRef.current += 1;
 
@@ -343,6 +392,9 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
     listeningModeRef.current = "none";
     setListeningMode("none");
     setSpeechPhase("waiting");
+    stopMediaStream(camStreamRef.current);
+    camStreamRef.current = null;
+    setCamStream(null);
 
     if (!submitResult) {
       capturedFrameRef.current = null;
@@ -443,25 +495,97 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
   };
 
   const startVoiceCapture = async (triggerMode: CaptureTriggerMode = "handsfree") => {
-    if (isRunningRef.current || captureActiveRef.current || isTranscribingRef.current) return;
+    if (
+      isRunningRef.current ||
+      captureActiveRef.current ||
+      awaitingPermissionRef.current ||
+      isTranscribingRef.current
+    ) {
+      return;
+    }
     captureActiveRef.current = true;
+    releasedDuringPermissionRef.current = false;
     captureTokenRef.current += 1;
     const token = captureTokenRef.current;
     captureTriggerRef.current = triggerMode;
     setCaptureTrigger(triggerMode);
 
-    const mode = videoArmedRef.current ? "video" : "voice";
+    const wantVideo = videoArmedRef.current;
+    const mode = wantVideo ? "video" : "voice";
+    setVoiceNotice(null);
+    capturedFrameRef.current = null;
+
+    const controller = getCaptureController();
+    // Unlock AudioContext synchronously in gesture before awaiting permissions/getUserMedia (iOS Safari)
+    controller.primeInGesture();
+
+    // Check mic/camera permissions BEFORE entering the blurred listening/video UI.
+    // While the browser permission prompt is open, Kairo stays calmly on the composer.
+    const perms = await checkCapturePermissions(wantVideo);
+    if (captureTokenRef.current !== token) {
+      captureActiveRef.current = false;
+      return;
+    }
+    if (perms.mic === "unsupported") {
+      captureActiveRef.current = false;
+      showNotice(wantVideo ? "Camera and microphone require HTTPS or localhost" : "Microphone requires HTTPS or localhost");
+      return;
+    }
+    if (perms.mic === "denied") {
+      captureActiveRef.current = false;
+      showNotice("Microphone is blocked — allow mic access in browser site settings");
+      return;
+    }
+    if (wantVideo && perms.camera === "denied") {
+      captureActiveRef.current = false;
+      setVideoArmed(false);
+      showNotice("Camera is blocked — allow camera access or tap Mic for voice");
+      return;
+    }
+
+    const needsPrompt = perms.mic !== "granted" || (wantVideo && perms.camera !== "granted");
+    if (needsPrompt) {
+      awaitingPermissionRef.current = true;
+      setRequestingPerm(wantVideo ? "cam_mic" : "mic");
+    }
+
+    const preflight = await preflightMediaAccess(wantVideo, perms);
+    awaitingPermissionRef.current = false;
+    setRequestingPerm("none");
+
+    if (captureTokenRef.current !== token) {
+      if (preflight.ok) {
+        stopMediaStream(preflight.micStream);
+        stopMediaStream(preflight.camStream);
+      }
+      captureActiveRef.current = false;
+      return;
+    }
+
+    if (!preflight.ok) {
+      captureActiveRef.current = false;
+      if (wantVideo && (preflight.reason === "cam_denied" || preflight.reason === "no_camera")) {
+        setVideoArmed(false);
+      }
+      showNotice(preflight.message);
+      return;
+    }
+
+    // If the user released Space/orb while tapping "Allow", seamlessly continue in hands-free mode.
+    const effectiveTrigger: CaptureTriggerMode =
+      releasedDuringPermissionRef.current && triggerMode === "hold" ? "handsfree" : triggerMode;
+    releasedDuringPermissionRef.current = false;
+    captureTriggerRef.current = effectiveTrigger;
+    setCaptureTrigger(effectiveTrigger);
+
+    // Permission is granted and streams are live — transition smoothly into listening/video mode.
+    camStreamRef.current = preflight.camStream;
+    setCamStream(preflight.camStream);
     listeningModeRef.current = mode;
     setListeningMode(mode);
     setSpeechPhase("waiting");
     setMobileOrbFirst(false);
-    setVoiceNotice(null);
     clearLiveTranscript();
-    capturedFrameRef.current = null;
-
-    const controller = getCaptureController();
-    // Unlock AudioContext synchronously in gesture before awaiting mic permissions (iOS Safari)
-    controller.primeInGesture();
 
     const liveTx = getLiveTranscriber();
     liveTx.start({
@@ -481,8 +605,9 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
     });
 
     const started = await controller.start({
-      triggerMode,
+      triggerMode: effectiveTrigger,
       isVideo: mode === "video",
+      existingStream: preflight.micStream,
       audioBandsRef,
       onPcmFrame: (samples, sampleRate) => {
         if (captureActiveRef.current && captureTokenRef.current === token) {
@@ -514,6 +639,9 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
 
     if (!started && captureTokenRef.current === token) {
       liveTranscriberRef.current?.stop();
+      stopMediaStream(camStreamRef.current);
+      camStreamRef.current = null;
+      setCamStream(null);
       clearLiveTranscript();
       captureActiveRef.current = false;
       listeningModeRef.current = "none";
@@ -546,7 +674,7 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
       if (e.code === "Escape") {
         if (captureActiveRef.current) {
           spaceHeldRef.current = false;
-          void stopVoiceRef.current(false, "manual");
+          void stopVoiceRef.current(false, "escape");
           return;
         }
         if (isTranscribingRef.current) {
@@ -572,13 +700,21 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
       void stopVoiceRef.current(true, "manual");
     };
     const onBlur = () => {
+      // Browser permission popups steal window focus — keep the prompt alive and continue in hands-free mode.
+      if (awaitingPermissionRef.current) {
+        if (spaceHeldRef.current) {
+          spaceHeldRef.current = false;
+          releasedDuringPermissionRef.current = true;
+        }
+        return;
+      }
       if (!spaceHeldRef.current) return;
       spaceHeldRef.current = false;
       void stopVoiceRef.current(true, "manual");
     };
     const onVisibilityChange = () => {
-      // Stop active mic/cam immediately if user backgrounds app or locks phone
-      if (document.hidden && captureActiveRef.current) {
+      // Ignore mobile OS permission sheets momentarily reporting document.hidden during permission grant.
+      if (document.hidden && captureActiveRef.current && !awaitingPermissionRef.current) {
         spaceHeldRef.current = false;
         void stopVoiceRef.current(false);
       }
@@ -778,6 +914,7 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
         <KairoVideoStage
           ref={videoStageRef}
           active={listeningMode === "video"}
+          externalStream={camStream}
           audioBandsRef={audioBandsRef}
           onFrameUploaded={handleFrameUploaded}
           onClose={() => void stopVoiceCapture(false)}
@@ -1010,7 +1147,7 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
                         type="button"
                         onClick={(e) => {
                           e.currentTarget.blur();
-                          setVideoArmed((v) => !v);
+                          void handleToggleVideoArmed();
                         }}
                         aria-label={videoArmed ? "Disarm live camera" : "Arm live camera for voice"}
                         aria-pressed={videoArmed}
@@ -1026,13 +1163,16 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
                       <button
                         type="button"
                         onContextMenu={(e) => e.preventDefault()}
+                        aria-busy={requestingPerm !== "none"}
                         onClick={(e) => {
                           e.currentTarget.blur();
                           void startVoiceCapture("handsfree");
                         }}
-                        aria-label="Start voice input"
+                        aria-label={requestingPerm !== "none" ? "Waiting for permission" : "Start voice input"}
                         title="Voice input (tap to speak, or hold Space)"
-                        className="relative flex h-[36px] w-[36px] touch-manipulation select-none items-center justify-center rounded-full bg-[#0007cd] text-[#f5f6f8] transition-[background-color,transform] duration-100 ease-out before:absolute before:-inset-1 before:content-[''] active:scale-[0.94] active:bg-[#0005a3] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#638cff] [@media(hover:hover)_and_(pointer:fine)]:hover:bg-[#1422e8]"
+                        className={`relative flex h-[36px] w-[36px] touch-manipulation select-none items-center justify-center rounded-full bg-[#0007cd] text-[#f5f6f8] transition-[background-color,transform] duration-100 ease-out before:absolute before:-inset-1 before:content-[''] active:scale-[0.94] active:bg-[#0005a3] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#638cff] [@media(hover:hover)_and_(pointer:fine)]:hover:bg-[#1422e8] ${
+                          requestingPerm !== "none" && !reducedMotion ? "animate-pulse" : ""
+                        }`}
                       >
                         <Microphone size={16} />
                       </button>
@@ -1183,7 +1323,7 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
                         type="button"
                         onClick={(e) => {
                           e.currentTarget.blur();
-                          setVideoArmed((v) => !v);
+                          void handleToggleVideoArmed();
                         }}
                         aria-label={videoArmed ? "Disarm live camera" : "Arm live camera for voice"}
                         aria-pressed={videoArmed}
@@ -1211,13 +1351,16 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
                         <button
                           type="button"
                           onContextMenu={(e) => e.preventDefault()}
+                          aria-busy={requestingPerm !== "none"}
                           onClick={(e) => {
                             e.currentTarget.blur();
                             void startVoiceCapture("handsfree");
                           }}
-                          aria-label="Start voice input"
+                          aria-label={requestingPerm !== "none" ? "Waiting for permission" : "Start voice input"}
                           title="Voice input (tap to speak, or hold Space)"
-                          className="relative flex h-[36px] w-[36px] touch-manipulation select-none items-center justify-center rounded-full bg-[#0007cd] text-[#f5f6f8] transition-[background-color,transform] duration-100 ease-out before:absolute before:-inset-1 before:content-[''] active:scale-[0.94] active:bg-[#0005a3] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#638cff] [@media(hover:hover)_and_(pointer:fine)]:hover:bg-[#1422e8]"
+                          className={`relative flex h-[36px] w-[36px] touch-manipulation select-none items-center justify-center rounded-full bg-[#0007cd] text-[#f5f6f8] transition-[background-color,transform] duration-100 ease-out before:absolute before:-inset-1 before:content-[''] active:scale-[0.94] active:bg-[#0005a3] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#638cff] [@media(hover:hover)_and_(pointer:fine)]:hover:bg-[#1422e8] ${
+                            requestingPerm !== "none" && !reducedMotion ? "animate-pulse" : ""
+                          }`}
                         >
                           <Microphone size={16} />
                         </button>
@@ -1231,7 +1374,16 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
         </div>
       </div>
 
-      {voiceNotice ? (
+      {requestingPerm !== "none" ? (
+        <p className="relative z-50 mt-2.5 flex items-center justify-center gap-2 text-center text-[12px] text-[#8cb0ff]" role="status" aria-live="polite">
+          <span aria-hidden="true" className={`h-1.5 w-1.5 rounded-full bg-[#638cff] ${reducedMotion ? "" : "animate-pulse"}`} />
+          <span>
+            {requestingPerm === "cam_mic"
+              ? "Allow camera & microphone access to start…"
+              : "Allow microphone access to start…"}
+          </span>
+        </p>
+      ) : voiceNotice ? (
         <p className="relative z-50 mt-2.5 text-center text-[12px] text-[#f5f6f8]" role="status" aria-live="polite">
           {voiceNotice}
         </p>

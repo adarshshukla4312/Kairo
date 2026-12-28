@@ -15,6 +15,7 @@ export interface KairoVideoStageHandle {
 
 interface KairoVideoStageProps {
   active: boolean;
+  externalStream?: MediaStream | null;
   audioBands?: number[];
   audioBandsRef?: MutableRefObject<number[]>;
   onFrameUploaded: (frame: CapturedFrameInfo) => void;
@@ -63,7 +64,7 @@ function buildThumbnailDataUrl(source: HTMLCanvasElement): string {
 }
 
 export const KairoVideoStage = forwardRef<KairoVideoStageHandle, KairoVideoStageProps>(function KairoVideoStage(
-  { active, audioBands, audioBandsRef, onFrameUploaded, onClose },
+  { active, externalStream, audioBands, audioBandsRef, onFrameUploaded, onClose },
   ref
 ) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -218,7 +219,11 @@ export const KairoVideoStage = forwardRef<KairoVideoStageHandle, KairoVideoStage
       return;
     }
 
+    const externalStreamRef = externalStream;
     const acquireCamera = async (): Promise<MediaStream> => {
+      if (externalStreamRef && externalStreamRef.getVideoTracks().some((t) => t.readyState === "live")) {
+        return externalStreamRef;
+      }
       try {
         return await navigator.mediaDevices.getUserMedia({
           video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, height: { ideal: 720 } },
@@ -306,7 +311,7 @@ export const KairoVideoStage = forwardRef<KairoVideoStageHandle, KairoVideoStage
         videoRef.current.srcObject = null;
       }
     };
-  }, [active, captureAndUpload]);
+  }, [active, externalStream, captureAndUpload]);
 
   // Drive the 5 live audio meter bars directly via GPU scaleY() with zero React re-renders
   useEffect(() => {

@@ -42,6 +42,7 @@ export interface VoiceCaptureResult {
 export interface VoiceCaptureStartOptions {
   triggerMode: CaptureTriggerMode;
   isVideo?: boolean;
+  existingStream?: MediaStream | null;
   audioBandsRef: MutableRefObject<number[]>;
   onPcmFrame?: (samples: Float32Array, sampleRate: number) => void;
   onSpeechPhase?: (phase: SpeechPhase) => void;
@@ -499,7 +500,7 @@ export class VoiceCaptureController {
     this.primeInGesture();
 
     try {
-      const stream = await acquireConditionedMicStream();
+      const stream = options.existingStream ?? (await acquireConditionedMicStream());
       if (!this.active) {
         stream.getTracks().forEach((t) => t.stop());
         return false;
@@ -631,6 +632,9 @@ export class VoiceCaptureController {
       return true;
     } catch (err) {
       this.active = false;
+      if (options.existingStream && !this.stream) {
+        options.existingStream.getTracks().forEach((t) => t.stop());
+      }
       this.cleanupResources();
       const msg =
         err instanceof Error && err.message === "HTTPS_REQUIRED"
