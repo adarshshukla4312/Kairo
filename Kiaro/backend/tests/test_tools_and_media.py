@@ -52,8 +52,23 @@ def test_media_compression_and_ttl_store() -> None:
     assert pick_image_profile(True, "Analyze this circuit diagram") == "large_vision_hq"
 
     uri_small, meta_small = compress_image_for_vlm(raw, "small_vision_fast")
-    assert uri_small.startswith("data:image/jpeg;base64,")
+    assert uri_small.startswith("data:image/webp;base64,")
     assert max(meta_small["sent_w"], meta_small["sent_h"]) <= 512
+
+    # Already-compact WebP within max_edge passes through without double-transcode bloat
+    small_webp_buf = io.BytesIO()
+    Image.new("RGB", (640, 480), color=(40, 120, 200)).save(small_webp_buf, format="WEBP", quality=78, method=2)
+    small_webp = small_webp_buf.getvalue()
+    uri_pass, meta_pass = compress_image_for_vlm(small_webp, "large_vision_hq")
+    assert uri_pass.startswith("data:image/webp;base64,")
+    assert meta_pass["sent_kb"] <= meta_pass["raw_kb"]
+    assert meta_pass["sent_w"] == 640 and meta_pass["sent_h"] == 480
+
+    # Large WebP resized for large_vision_hq stays <= 1024px and stays WebP (never bloats into 4:4:4 JPEG)
+    hq_uri, hq_meta = compress_image_for_vlm(raw, "large_vision_hq")
+    assert hq_uri.startswith("data:image/webp;base64,")
+    assert max(hq_meta["sent_w"], hq_meta["sent_h"]) <= 1024
+    assert hq_meta["sent_kb"] <= hq_meta["raw_kb"]
 
     store = MediaStore(ttl_seconds=0.05)
     media_id = store.put(raw)

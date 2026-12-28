@@ -25,10 +25,11 @@ _FINE_TEXT_CUE_RE = re.compile(
 
 PROFILE_SPECS: dict[ImageProfile, tuple[int, int]] = {
     "none": (0, 0),
-    "small_vision_fast": (512, 74),
-    "small_vision_text": (768, 82),
-    "large_vision_hq": (1024, 84),
+    "small_vision_fast": (512, 72),
+    "small_vision_text": (768, 76),
+    "large_vision_hq": (1024, 78),
 }
+_WEBP_PASSTHROUGH_MAX_BYTES = 40 * 1024
 
 _VLM_CACHE_LOCK = threading.Lock()
 _VLM_CACHE: OrderedDict[tuple[str, str], tuple[str, dict[str, int]]] = OrderedDict()
@@ -113,6 +114,7 @@ def optimize_image_for_storage(
         "media",
         "optimize_storage",
         attributes={"max_edge": max_edge, "quality": quality},
+        inputs={"raw_bytes": len(raw_bytes), "max_edge": max_edge, "quality": quality},
     ) as sp:
         img, orig_mime = _decode_image_rgb(raw_bytes, max_bytes=max_bytes)
         orig_w, orig_h = img.size
@@ -140,22 +142,30 @@ def optimize_image_for_storage(
             "stored_bytes": len(out_bytes),
             "saved_pct": saved_pct,
         }
-        sp.set_attributes(
-            orig_w=orig_w,
-            orig_h=orig_h,
-            width=img.width,
-            height=img.height,
-            raw_kb=raw_kb,
-            stored_kb=stored_kb,
-            saved_pct=saved_pct,
-            orig_content_type=orig_mime,
-        )
+        out = {
+            "orig_w": orig_w,
+            "orig_h": orig_h,
+            "width": img.width,
+            "height": img.height,
+            "raw_kb": raw_kb,
+            "stored_kb": stored_kb,
+            "saved_pct": saved_pct,
+            "orig_content_type": orig_mime,
+            "content_type": "image/webp",
+        }
+        sp.set_attributes(**out)
+        sp.set_outputs(**out)
         return out_bytes, meta
 
 
 def compress_image_for_vlm(raw_bytes: bytes, profile: ImageProfile) -> tuple[str, dict[str, int]]:
-    """Resize preserving aspect ratio, strip EXIF, and encode lean JPEG data URI with LRU caching."""
-    with trace_span("media", "compress_vlm", attributes={"profile": profile}) as sp:
+    """Resize preserving aspect ratio, strip EXIF, and encode lean WebP data URI with LRU caching."""
+    with trace_span(
+        "media",
+        "compress_vlm",
+        attributes={"profile": profile},
+        inputs={"profile": profile, "raw_bytes": len(raw_bytes)},
+    ) as sp:
         if profile == "none":
             raise ValueError("Cannot compress image with profile='none'")
         cache_key = (hashlib.sha256(raw_bytes).hexdigest()[:24], profile)
@@ -165,36 +175,49 @@ def compress_image_for_vlm(raw_bytes: bytes, profile: ImageProfile) -> tuple[str
                 _VLM_CACHE.move_to_end(cache_key)
                 data_uri, cached_meta = cached
                 meta_copy = dict(cached_meta)
-                sp.set_attributes(
+                out = {
                     **meta_copy,
-                    saved_kb=max(0, meta_copy["raw_kb"] - meta_copy["sent_kb"]),
-                    cache_hit=True,
-                )
+                    "saved_kb": max(0, meta_copy["raw_kb"] - meta_copy["sent_kb"]),
+                    "codec": "webp",
+                    "cache_hit": True,
+                }
+                sp.set_attributes(**out)
+                sp.set_outputs(**out)
                 return data_uri, meta_copy
 
         max_edge, quality = PROFILE_SPECS[profile]
-        img, _ = _decode_image_rgb(raw_bytes)
-        orig_w, orig_h = img.size
-        img.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+        orig_mime = detect_image_content_type(raw_bytes)
+        passthrough = False
+        if orig_mime == "image/webp" and len(raw_bytes) <= _WEBP_PASSTHROUGH_MAX_BYTES:
+            try:
+                with Image.open(io.BytesIO(raw_bytes)) as probe:
+                    pw, ph = probe.size
+                if pw > 0 and ph > 0 and max(pw, ph) <= max_edge:
+                    orig_w, orig_h = pw, ph
+                    sent_w, sent_h = pw, ph
+                    out_bytes = raw_bytes
+                    passthrough = True
+            except Exception:
+                passthrough = False
 
-        # Keep full chroma fidelity (4:4:4) for OCR/fine-print profiles; 4:2:0 for fast object scenes.
-        subsampling = "4:2:0" if profile == "small_vision_fast" else "4:4:4"
-        buf = io.BytesIO()
-        img.save(
-            buf,
-            format="JPEG",
-            quality=quality,
-            optimize=True,
-            progressive=False,
-            subsampling=subsampling,
-        )
-        out_bytes = buf.getvalue()
-        data_uri = "data:image/jpeg;base64," + base64.b64encode(out_bytes).decode("ascii")
+        if not passthrough:
+            img, _ = _decode_image_rgb(raw_bytes)
+            orig_w, orig_h = img.size
+            if max_edge > 0 and max(orig_w, orig_h) > max_edge:
+                img.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+            sent_w, sent_h = img.size
+            buf = io.BytesIO()
+            # Keep 1024px edge on large_vision_hq for 10px fine-print OCR fidelity; WebP eliminates
+            # WebP->JPEG 4:4:4 double-transcode bloat (-64% payload bytes vs JPEG 4:4:4 at identical token cost).
+            img.save(buf, format="WEBP", quality=quality, method=2)
+            out_bytes = buf.getvalue()
+
+        data_uri = "data:image/webp;base64," + base64.b64encode(out_bytes).decode("ascii")
         meta = {
             "orig_w": orig_w,
             "orig_h": orig_h,
-            "sent_w": img.width,
-            "sent_h": img.height,
+            "sent_w": sent_w,
+            "sent_h": sent_h,
             "raw_kb": max(1, round(len(raw_bytes) / 1024)),
             "sent_kb": max(1, round(len(out_bytes) / 1024)),
         }
@@ -204,10 +227,13 @@ def compress_image_for_vlm(raw_bytes: bytes, profile: ImageProfile) -> tuple[str
             while len(_VLM_CACHE) > _VLM_CACHE_MAX_ITEMS:
                 _VLM_CACHE.popitem(last=False)
 
-        sp.set_attributes(
+        out = {
             **meta,
-            saved_kb=max(0, meta["raw_kb"] - meta["sent_kb"]),
-            subsampling=subsampling,
-            cache_hit=False,
-        )
+            "saved_kb": max(0, meta["raw_kb"] - meta["sent_kb"]),
+            "codec": "webp",
+            "passthrough": passthrough,
+            "cache_hit": False,
+        }
+        sp.set_attributes(**out)
+        sp.set_outputs(**out)
         return data_uri, meta

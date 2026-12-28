@@ -179,7 +179,7 @@ def test_vlm_compression_cache_and_bounded_ram_lru() -> None:
     uri2, meta2 = compress_image_for_vlm(raw, "small_vision_text")
     assert uri1 == uri2
     assert meta1 == meta2
-    assert uri1.startswith("data:image/jpeg;base64,")
+    assert uri1.startswith("data:image/webp;base64,")
 
     store = MediaStore(ttl_seconds=60.0, max_bytes=1024, max_items=2)
     id1 = store.put(b"a" * 400)
