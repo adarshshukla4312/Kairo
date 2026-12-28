@@ -15,7 +15,7 @@
 
 <br>
 
-[![Live Demo](https://img.shields.io/badge/▶_Launch_Live_Demo-Google_Cloud_Run-1D3CFF?style=for-the-badge&logo=googlecloud&logoColor=white)](https://kairo-u4nhyd5n6q-ue.a.run.app)
+[![Live Demo](https://img.shields.io/badge/▶_Launch_Live_Demo-Render-1D3CFF?style=for-the-badge&logo=render&logoColor=white)](https://kairo-snh-ai-02.onrender.com)
 
 </div>
 
@@ -281,9 +281,9 @@ Results from [`final_v2_report.json`](Kiaro/backend/data/benchmarks/final_v2_rep
 
 ## Quickstart: live demo, standalone release, Docker, and local
 
-### Live demo (Google Cloud Run)
+### Live demo (Render)
 
-Try the Control Room directly at **[https://kairo-u4nhyd5n6q-ue.a.run.app](https://kairo-u4nhyd5n6q-ue.a.run.app)** (`us-east1`, `512 MiB` container serving the built React UI alongside FastAPI with Groq, Cloudflare, Tavily, and OpenRouter connected). Cloud Run scales down to zero when idle, so the first visit after a quiet stretch takes a few seconds to wake.
+Try the Control Room directly at **[https://kairo-snh-ai-02.onrender.com](https://kairo-snh-ai-02.onrender.com)** (configured via [`render.yaml`](render.yaml) inside a single Docker container on port `10000` serving the built React UI alongside FastAPI and all three local Stage-0 INT8 ONNX models under `512 MB` RAM with `KAIRO_LOW_MEM_ORT=1`). Free Render instances spin down after 15 minutes idle and auto-wake on HTTP visit.
 
 ### Option 1: All-in-one release bundle (easiest offline/local run)
 
@@ -483,7 +483,7 @@ When a `P2` or `P3` response truncates, hedges, fails an AST tool check, or hits
 kairo/
 ├── README.md                              # Root project and adaptive inference architecture docs
 ├── Dockerfile                             # Single-container build (React SPA + FastAPI + ONNX on :10000)
-├── render.yaml                            # Optional Render Web Service blueprint (low-mem ORT on :10000)
+├── render.yaml                            # Render Free Web Service blueprint (low-mem ORT on :10000)
 ├── .env.example                           # Environment template for provider keys
 ├── deploy/                                # Standalone GitHub Release bundle builder (`build_release.py`)
 ├── .devcontainer/                         # Pre-configured GitHub Codespaces environment
