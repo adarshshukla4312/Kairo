@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@import "katex/dist/katex.min.css";
 
 /* Gate hover utilities to fine Hover-capable pointers so touch taps never leave sticky hover states */
 @custom-variant hover {
@@ -110,6 +111,24 @@ body {
 .font-mono-tabular {
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
   font-variant-numeric: tabular-nums;
+}
+
+/* KaTeX dark-obsidian math styling + mobile horizontal overflow protection */
+.katex {
+  font-size: 1.02em;
+  color: inherit;
+}
+
+.katex-display {
+  margin: 0.65rem 0;
+  padding: 0.35rem 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+}
+
+.katex-display > .katex {
+  white-space: nowrap;
 }
 
 /* Subtle dark scrollbars matching obsidian surfaces */

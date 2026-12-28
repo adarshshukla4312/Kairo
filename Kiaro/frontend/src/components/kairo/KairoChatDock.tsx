@@ -21,6 +21,7 @@ import {
 } from "@phosphor-icons/react";
 import { transcribeAudio, uploadMedia } from "../../api/client";
 import { optimizeImageForUpload } from "../../lib/imageOptimize";
+import { KairoLiveTranscriber, type LiveTranscriberStatus } from "../../lib/liveTranscriber";
 import {
   type CaptureTriggerMode,
   type SpeechPhase,
@@ -196,6 +197,10 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
     }
   });
   const [isTranscribing, setIsTranscribing] = useState(false);
+  const [liveFinal, setLiveFinal] = useState("");
+  const [liveInterim, setLiveInterim] = useState("");
+  const [liveSttStatus, setLiveSttStatus] = useState<LiveTranscriberStatus>("connecting");
+  const [handoffTranscript, setHandoffTranscript] = useState("");
   const [voiceNotice, setVoiceNotice] = useState<string | null>(null);
   const [attachments, setAttachments] = useState<AttachedImage[]>([]);
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
@@ -209,6 +214,8 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const captureCtrlRef = useRef<VoiceCaptureController | null>(null);
+  const liveTranscriberRef = useRef<KairoLiveTranscriber | null>(null);
+  const liveFullRef = useRef("");
   const sttAbortRef = useRef<AbortController | null>(null);
   const capturedFrameRef = useRef<CapturedFrameInfo | null>(null);
   const videoStageRef = useRef<KairoVideoStageHandle | null>(null);
@@ -236,6 +243,21 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
       captureCtrlRef.current = new VoiceCaptureController();
     }
     return captureCtrlRef.current;
+  }, []);
+
+  const getLiveTranscriber = useCallback(() => {
+    if (!liveTranscriberRef.current) {
+      liveTranscriberRef.current = new KairoLiveTranscriber();
+    }
+    return liveTranscriberRef.current;
+  }, []);
+
+  const clearLiveTranscript = useCallback(() => {
+    liveFullRef.current = "";
+    setLiveFinal("");
+    setLiveInterim("");
+    setHandoffTranscript("");
+    setLiveSttStatus("connecting");
   }, []);
 
   const toggleSttLang = useCallback(() => {
@@ -273,6 +295,7 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
       mql.removeEventListener("change", onChange);
       if (noticeTimerRef.current) window.clearTimeout(noticeTimerRef.current);
       sttAbortRef.current?.abort();
+      liveTranscriberRef.current?.stop();
       captureCtrlRef.current?.dispose();
     };
   }, []);
@@ -313,6 +336,8 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
     }
 
     const captureRes = await getCaptureController().stop({ submit: submitResult, tailGraceMs });
+    liveTranscriberRef.current?.stop();
+    const frozenLiveText = liveFullRef.current.trim();
     const finalFrame = await finalFramePromise;
 
     listeningModeRef.current = "none";
@@ -321,6 +346,7 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
 
     if (!submitResult) {
       capturedFrameRef.current = null;
+      clearLiveTranscript();
       if (reason === "auto_timeout") {
         showNotice("No speech detected — tap Mic when you're ready");
       }
@@ -329,10 +355,14 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
 
     if (!captureRes || !captureRes.hadSpeech || captureRes.blob.size === 0) {
       capturedFrameRef.current = null;
+      clearLiveTranscript();
       showNotice("Didn't hear any speech — try speaking a bit closer");
       return;
     }
 
+    if (frozenLiveText) {
+      setHandoffTranscript(frozenLiveText);
+    }
     isTranscribingRef.current = true;
     setIsTranscribing(true);
     const sttCtrl = new AbortController();
@@ -344,15 +374,17 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
         hint: wasVideo ? "live camera visual object description" : undefined,
         signal: sttCtrl.signal,
       });
-      const clean = transcript.trim();
+      const clean = transcript.trim() || frozenLiveText;
       if (!clean) {
         capturedFrameRef.current = null;
+        clearLiveTranscript();
         showNotice("Didn't catch clear speech — try speaking a bit closer");
         return;
       }
 
       const frame = finalFrame ?? capturedFrameRef.current;
       capturedFrameRef.current = null;
+      clearLiveTranscript();
 
       // Low-confidence safety net: let user review/edit instead of blindly submitting garbled STT
       const lowConfidence = stt.avg_logprob < -0.75 || stt.no_speech_prob >= 0.55;
@@ -391,8 +423,15 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
       });
     } catch (err) {
       capturedFrameRef.current = null;
+      clearLiveTranscript();
       if ((err as Error | undefined)?.name !== "AbortError") {
-        showNotice("Couldn't transcribe voice — check connection and try again");
+        if (frozenLiveText) {
+          setText(frozenLiveText);
+          setExpanded(true);
+          showNotice("Using live captions — review or tap Send");
+        } else {
+          showNotice("Couldn't transcribe voice — check connection and try again");
+        }
       }
     } finally {
       if (sttAbortRef.current === sttCtrl) {
@@ -417,16 +456,39 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
     setSpeechPhase("waiting");
     setMobileOrbFirst(false);
     setVoiceNotice(null);
+    clearLiveTranscript();
     capturedFrameRef.current = null;
 
     const controller = getCaptureController();
     // Unlock AudioContext synchronously in gesture before awaiting mic permissions (iOS Safari)
     controller.primeInGesture();
 
+    const liveTx = getLiveTranscriber();
+    liveTx.start({
+      language: sttLangRef.current,
+      onTranscript: ({ finalText, interimText, fullText }) => {
+        if (captureActiveRef.current && captureTokenRef.current === token) {
+          liveFullRef.current = fullText;
+          setLiveFinal(finalText);
+          setLiveInterim(interimText);
+        }
+      },
+      onStatus: (status) => {
+        if (captureActiveRef.current && captureTokenRef.current === token) {
+          setLiveSttStatus(status);
+        }
+      },
+    });
+
     const started = await controller.start({
       triggerMode,
       isVideo: mode === "video",
       audioBandsRef,
+      onPcmFrame: (samples, sampleRate) => {
+        if (captureActiveRef.current && captureTokenRef.current === token) {
+          liveTx.pushFloatSamples(samples, sampleRate);
+        }
+      },
       onSpeechPhase: (phase) => {
         if (captureActiveRef.current && captureTokenRef.current === token) {
           setSpeechPhase(phase);
@@ -451,6 +513,8 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
     });
 
     if (!started && captureTokenRef.current === token) {
+      liveTranscriberRef.current?.stop();
+      clearLiveTranscript();
       captureActiveRef.current = false;
       listeningModeRef.current = "none";
       setListeningMode("none");
@@ -721,6 +785,63 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
 
         {/* Interruptible GPU state switcher: Fluid Capsule <-> Listening Pill <-> Mobile Orb Spacer <-> Composer */}
         <div className="relative z-20 flex w-full flex-col items-center">
+          {/* Live Deepgram Transcript Stage (subtle Dessq-inspired two-tone caption slot, zero layout shift) */}
+          <AnimatePresence initial={false}>
+            {(listeningMode !== "none" || (isTranscribing && Boolean(handoffTranscript))) && (
+              <motion.div
+                key="live-transcript-stage"
+                aria-live="polite"
+                initial={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 6, scale: 0.985 }}
+                animate={
+                  isTranscribing
+                    ? { opacity: 0.78, y: 0, scale: 0.985 }
+                    : { opacity: 1, y: 0, scale: 1 }
+                }
+                exit={
+                  reducedMotion
+                    ? { opacity: 0, pointerEvents: "none", transition: { duration: 0.1 } }
+                    : { opacity: 0, y: 4, scale: 0.985, pointerEvents: "none", transition: { duration: 0.16, ease: EASE_OUT } }
+                }
+                transition={{ duration: reducedMotion ? 0.1 : 0.22, ease: EASE_OUT }}
+                className="mb-3 flex min-h-[44px] w-full max-w-[420px] flex-col items-center justify-center rounded-[18px] border border-white/[0.08] bg-[#0b0d12]/72 px-4 py-2.5 text-center backdrop-blur-md"
+              >
+                {handoffTranscript && isTranscribing ? (
+                  <p
+                    dir="auto"
+                    className="line-clamp-3 text-balance text-[14.5px] font-medium leading-[1.45] tracking-[-0.01em] text-[#d6d9e0]"
+                  >
+                    {handoffTranscript}
+                  </p>
+                ) : liveFinal || liveInterim ? (
+                  <p
+                    dir="auto"
+                    className="line-clamp-3 text-balance text-[15px] font-medium leading-[1.45] tracking-[-0.01em]"
+                  >
+                    {liveFinal && <span className="text-[#f5f6f8]">{liveFinal}</span>}
+                    {liveFinal && liveInterim && " "}
+                    {liveInterim && <span className="text-[#9aa2b3]">{liveInterim}</span>}
+                  </p>
+                ) : (
+                  <p className="inline-flex items-center gap-2 text-[13px] text-[#9aa2b3]">
+                    <span
+                      aria-hidden="true"
+                      className={`h-1.5 w-1.5 rounded-full bg-[#38bdf8] ${
+                        reducedMotion ? "" : "animate-pulse"
+                      }`}
+                    />
+                    <span>
+                      {liveSttStatus === "unavailable"
+                        ? "Listening — words appear when you finish"
+                        : liveSttStatus === "live"
+                          ? "Speak now…"
+                          : "Connecting live captions…"}
+                    </span>
+                  </p>
+                )}
+              </motion.div>
+            )}
+          </AnimatePresence>
+
           <AnimatePresence initial={false} mode="popLayout">
             {isFluidCapsule ? (
               <motion.div
@@ -746,8 +867,15 @@ export const KairoChatDock = forwardRef<KairoChatDockHandle, KairoChatDockProps>
                 animate={enterAnimate}
                 exit={exitState}
                 transition={enterTransition}
-                className="w-full max-w-[380px] origin-bottom"
+                className="relative w-full max-w-[380px] origin-bottom"
               >
+                {/* Subtle energy-reactive cobalt breath glow behind the listening pill */}
+                <span
+                  aria-hidden="true"
+                  className={`pointer-events-none absolute -inset-x-3 -inset-y-2 -z-10 rounded-[32px] bg-[radial-gradient(ellipse_at_center,rgba(56,189,248,0.22),rgba(22,74,255,0.12)_48%,transparent_76%)] blur-md transition-[opacity,transform] duration-200 ease-out motion-reduce:transform-none motion-reduce:transition-none ${
+                    speechPhase === "speaking" ? "scale-[1.03] opacity-100" : "scale-100 opacity-35"
+                  }`}
+                />
                 <div
                   className="kairo-dock-bar relative flex h-[48px] w-full flex-col justify-center overflow-hidden rounded-[24px] px-3.5 py-0"
                   style={{

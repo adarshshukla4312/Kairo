@@ -57,9 +57,9 @@ class ErrorBoundary extends Component<{ children: ReactNode }, { hasError: boole
 }
 
 const TIER_ROUTE_SHORT: Record<string, string> = {
-  Easy: "Fast model",
-  Medium: "Web + LLM",
-  Hard: "RAG + Parallel verify",
+  Easy: "Qwen 27B",
+  Medium: "Firecrawl + LLM",
+  Hard: "120B + Sarvam verify",
 };
 
 const MOBILE_SUGGESTION_SHORT: Partial<Record<PromptTier, string>> = {
@@ -87,7 +87,14 @@ export default function App() {
     const turnId = Math.random().toString(36).slice(2);
     setTurns((prev) => [
       ...prev,
-      { id: turnId, query: payload.query, images: payload.images, pending: true },
+      {
+        id: turnId,
+        query: payload.query,
+        images: payload.images,
+        inputMode: payload.input_mode,
+        stt: payload.stt ?? null,
+        pending: true,
+      },
     ]);
     setStageText("Routing...");
     setIsRunning(true);

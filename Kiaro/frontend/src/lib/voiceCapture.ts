@@ -3,7 +3,7 @@
  *
  * Design principles:
  * - Exclusive getUserMedia ownership (never runs concurrent webkitSpeechRecognition, avoiding iOS/Android mic lockout).
- * - AudioWorklet primary capture -> pure 16 kHz mono 16-bit PCM WAV (universally accepted by Groq & Cloudflare Whisper
+ * - AudioWorklet primary capture -> pure 16 kHz mono 16-bit PCM WAV (accepted by Deepgram Nova-3 & Groq Whisper)
  *   with zero fragmented-MP4/Opus demuxer bugs or end-frame clipping), with automatic MediaRecorder fallback.
  * - Client-side DSP: DC removal + 80 Hz high-pass filter, linear anti-aliased resample to 16 kHz, adaptive noise-floor
  *   silence trimming with generous phoneme pads (240 ms pre / 300 ms post), and soft RMS normalization to -18 dBFS.
@@ -43,6 +43,7 @@ export interface VoiceCaptureStartOptions {
   triggerMode: CaptureTriggerMode;
   isVideo?: boolean;
   audioBandsRef: MutableRefObject<number[]>;
+  onPcmFrame?: (samples: Float32Array, sampleRate: number) => void;
   onSpeechPhase?: (phase: SpeechPhase) => void;
   onAutoStop?: (reason: AutoStopReason) => void;
   onError?: (message: string) => void;
@@ -436,6 +437,7 @@ export class VoiceCaptureController {
   private sourceNode: MediaStreamAudioSourceNode | null = null;
   private analyser: AnalyserNode | null = null;
   private workletNode: AudioWorkletNode | null = null;
+  private legacyTapNode: ScriptProcessorNode | null = null;
   private silentGain: GainNode | null = null;
   private workletUrl: string | null = null;
   private mediaRecorder: MediaRecorder | null = null;
@@ -543,9 +545,12 @@ export class VoiceCaptureController {
             node.port.onmessage = (ev: MessageEvent<Float32Array>) => {
               if (!this.active) return;
               const frame = ev.data;
-              if (frame && frame.length > 0 && this.pcmTotalSamples < maxSamples) {
-                this.pcmChunks.push(frame);
-                this.pcmTotalSamples += frame.length;
+              if (frame && frame.length > 0) {
+                if (this.pcmTotalSamples < maxSamples) {
+                  this.pcmChunks.push(frame);
+                  this.pcmTotalSamples += frame.length;
+                }
+                options.onPcmFrame?.(frame, this.ctx?.sampleRate || 48_000);
               }
             };
             // Connect through zero-gain sink so Chrome/Safari render the worklet graph silently
@@ -573,6 +578,28 @@ export class VoiceCaptureController {
 
       // Automatic fail-safe: MediaRecorder with 32 kbps speech bitrate & 250 ms timeslice
       if (!this.usePcm) {
+        if (this.ctx && this.sourceNode && options.onPcmFrame && typeof this.ctx.createScriptProcessor === "function") {
+          try {
+            const tap = this.ctx.createScriptProcessor(4096, 1, 1);
+            const zeroGain = this.ctx.createGain();
+            zeroGain.gain.value = 0;
+            const sr = this.ctx.sampleRate || 48_000;
+            tap.onaudioprocess = (ev: AudioProcessingEvent) => {
+              if (!this.active) return;
+              const ch = ev.inputBuffer.getChannelData(0);
+              if (ch && ch.length > 0) {
+                options.onPcmFrame?.(ch.slice(), sr);
+              }
+            };
+            this.sourceNode.connect(tap);
+            tap.connect(zeroGain);
+            zeroGain.connect(this.ctx.destination);
+            this.legacyTapNode = tap;
+            this.silentGain = zeroGain;
+          } catch {
+            // Live caption tap is best-effort only
+          }
+        }
         const preferredTypes = [
           "audio/webm;codecs=opus",
           "audio/webm",
@@ -884,6 +911,15 @@ export class VoiceCaptureController {
         // ignore
       }
       this.workletNode = null;
+    }
+    if (this.legacyTapNode) {
+      try {
+        this.legacyTapNode.onaudioprocess = null;
+        this.legacyTapNode.disconnect();
+      } catch {
+        // ignore
+      }
+      this.legacyTapNode = null;
     }
     if (this.silentGain) {
       try {

@@ -2,7 +2,9 @@ import { useState } from "react";
 import { Play } from "@phosphor-icons/react";
 import { runCompare } from "../../api/client";
 import { getPlanLabel } from "../../lib/dagMapper";
+import { humanizeModelName } from "../../lib/modelLabels";
 import type { CompareResponse, PolicyMode, TelemetryTrace } from "../../types/kairo";
+import { MarkdownMessage } from "../ui/MarkdownMessage";
 import { PROMPT_SUGGESTIONS } from "./ConversationStream";
 import { ExecutionDagButton } from "./ExecutionDagButton";
 
@@ -168,9 +170,9 @@ export function CompareView({
                   <span>{Math.round(result.kairo.confidence.calibrated * 100)}% reliability</span>
                 </div>
 
-                <p className="mt-4 max-w-[65ch] break-words [overflow-wrap:anywhere] text-[14.5px] leading-[1.68] text-[#eceef2]">
-                  {result.kairo.answer}
-                </p>
+                <div className="mt-4 max-w-[65ch] text-[14.5px] leading-[1.68] text-[#eceef2]">
+                  <MarkdownMessage content={result.kairo.answer} />
+                </div>
               </div>
 
               <div className="mt-5 flex flex-wrap items-center justify-between gap-2.5 border-t border-[#1f222a] pt-3.5">
@@ -216,9 +218,9 @@ export function CompareView({
                   <span>No RAG · Unverified</span>
                 </div>
 
-                <p className="mt-4 max-w-[65ch] break-words [overflow-wrap:anywhere] text-[14.5px] leading-[1.68] text-[#a6aab4]">
-                  {result.baseline.answer}
-                </p>
+                <div className="mt-4 max-w-[65ch] text-[14.5px] leading-[1.68] text-[#a6aab4]">
+                  <MarkdownMessage content={result.baseline.answer} />
+                </div>
               </div>
 
               <div className="mt-5 flex flex-wrap items-center justify-between gap-2.5 border-t border-[#1f222a] pt-3.5">
@@ -231,7 +233,9 @@ export function CompareView({
                   <span className="text-[12px] text-[#5a5e68]">No trace available</span>
                 )}
                 <span className="font-mono-tabular text-[11.5px] text-[#828794]">
-                  DeepSeek V3 685B (OpenRouter)
+                  {humanizeModelName(
+                    result.baseline.trace?.calls?.[0]?.model || "deepseek/deepseek-chat-v3-0324"
+                  )}
                 </span>
               </div>
             </article>

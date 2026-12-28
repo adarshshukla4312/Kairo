@@ -1,6 +1,14 @@
 import type { CallTelemetry, TelemetryTrace } from "@/types/kairo";
 import type { TraceSpan } from "@/components/ui/agent-trace";
 import { getPlanLabel, type StageDetailMetric } from "./dagMapper";
+import {
+  friendlyModelDesc,
+  humanizeRouterName,
+  humanizeSearchProvider,
+  isLlmProvider,
+  shortModelName as shortModel,
+  timelineModelName as timelineModel,
+} from "./modelLabels";
 
 export type HumanOutcome = "passed" | "blocked" | "skipped" | "warning" | "info";
 
@@ -39,39 +47,6 @@ function fmtDur(ms: number): string {
   if (ms <= 0.4) return "0 ms";
   if (ms < 1000) return `${Math.round(ms)} ms`;
   return `${(ms / 1000).toFixed(2)}s`;
-}
-
-function timelineModel(model: string): string {
-  if (model.includes("deepseek-chat-v3")) return "DeepSeek V3";
-  if (model.includes("gpt-4.1")) return "GPT-4.1";
-  if (model.includes("gpt-oss-120b")) return "120B";
-  if (model.includes("gpt-oss-20b")) return "20B";
-  if (model.includes("qwen3.8-27b")) return "Qwen 27B";
-  if (model.includes("deepseek-v4.1")) return "DeepSeek V4";
-  if (model.includes("deepseek-v4-flash-vision")) return "Vision V4";
-  return shortModel(model);
-}
-
-function shortModel(model: string): string {
-  if (model.includes("deepseek-chat-v3")) return "DeepSeek V3 685B";
-  if (model.includes("gpt-4.1")) return "GPT-4.1";
-  if (model.includes("gpt-oss-120b")) return "OpenAI 120B";
-  if (model.includes("gpt-oss-20b")) return "OpenAI 20B";
-  if (model.includes("qwen3.8-27b")) return "Qwen 3.8 27B";
-  if (model.includes("deepseek-v4.1")) return "DeepSeek V4.1";
-  if (model.includes("deepseek-v4-flash-vision")) return "DeepSeek V4 Vision";
-  if (model.includes("clef-omni")) return "Clef Intent Router";
-  if (model.includes("tavily")) return "Tavily Live Search";
-  return model.split("/").pop() || model;
-}
-
-function friendlyModelDesc(model: string): string {
-  if (model.includes("deepseek-chat-v3")) return "DeepSeek V3 685B (large cloud model)";
-  if (model.includes("gpt-oss-120b")) return "OpenAI 120B (deep reasoning)";
-  if (model.includes("gpt-oss-20b")) return "OpenAI 20B (fast backup)";
-  if (model.includes("qwen3.8-27b")) return "Qwen 3.8 27B (fast everyday & vision)";
-  if (model.includes("deepseek-v4-flash-vision")) return "DeepSeek V4 Vision (high-detail reader)";
-  return shortModel(model);
 }
 
 function humanVetoShort(reason: string | null): string {
@@ -139,8 +114,8 @@ function buildOrderedSteps(spans: TraceSpan[]): OrderedStepNode[] {
 
 function buildBaselineTimeline(trace: TelemetryTrace, arch: string): HumanTimelineDag {
   const calls = trace.calls || [];
-  const primary = calls.find((c) => c.provider === "groq" || c.provider === "openrouter");
-  const modelName = primary ? shortModel(primary.model) : "DeepSeek V3 685B";
+  const primary = calls.find((c) => isLlmProvider(c.provider));
+  const modelName = primary ? shortModel(primary.model) : "Baseline Large Model";
   const llmMs = Math.max(10, primary?.wall_ms ?? trace.wall_ms);
   const totalMs = Math.max(20, trace.wall_ms, llmMs + 4);
   const tokens = primary ? primary.prompt_tokens + primary.completion_tokens : trace.total_tokens;
@@ -185,7 +160,7 @@ function buildBaselineTimeline(trace: TelemetryTrace, arch: string): HumanTimeli
     "base-llm": {
       id: "base-llm",
       stepGroup: "Baseline Generation",
-      title: friendlyModelDesc(primary?.model || "deepseek/deepseek-chat-v3-0324"),
+      title: friendlyModelDesc(primary?.model || "baseline-large"),
       badge: primary?.ok === false ? "Error" : "Unverified pass",
       outcome: primary?.ok === false ? "blocked" : "info",
       durationLabel: fmtDur(llmMs),
@@ -194,7 +169,7 @@ function buildBaselineTimeline(trace: TelemetryTrace, arch: string): HumanTimeli
         : `${modelName} wrote the entire answer in one ungrounded pass without live search citations or a second model checking its work.`,
       whyChosen: "Using one large fixed model shows the latency cost of always routing everything to a heavyweight LLM even on straightforward questions.",
       metrics: [
-        { label: "Model", value: friendlyModelDesc(primary?.model || "deepseek/deepseek-chat-v3-0324") },
+        { label: "Model", value: friendlyModelDesc(primary?.model || "baseline-large") },
         { label: "Response time", value: fmtDur(llmMs) },
         { label: "Tokens processed", value: `${tokens} tokens` },
         { label: "Estimated cloud cost", value: `$${trace.cost.total_equiv_usd.toFixed(5)}` },
@@ -282,16 +257,20 @@ function buildNarrative(trace: TelemetryTrace): { headline: string; narrative: s
     };
   }
   if (trace.plan === "P3_REASON_SINGLE") {
+    const prim = (trace.calls || []).find((c) => isLlmProvider(c.provider) && (c.role === "primary" || c.role === "primary_hedge"));
+    const primLabel = prim ? shortModel(prim.model) : "our reasoning model";
     return {
       headline: `Solved with exact tools and deeper reasoning (${dur})`,
-      narrative: "Multi-step math or logic flagged a need for precision. Local CPU tools handled exact arithmetic first before OpenAI 120B built the final reply.",
+      narrative: `Multi-step math or logic flagged a need for precision. Local CPU tools handled exact arithmetic first before ${primLabel} built the final reply.`,
       outcome: trace.under_sla ? "passed" : "warning",
     };
   }
   if (trace.plan === "P_VISION_LARGE" || trace.plan === "P_VISION_SMALL") {
+    const vis = (trace.calls || []).find((c) => isLlmProvider(c.provider) && (c.role === "primary" || c.role === "escalated"));
+    const visLabel = vis ? shortModel(vis.model) : "our multimodal vision model";
     return {
       headline: `Read your image safely in ${dur}`,
-      narrative: `Your image was compressed locally to ${trace.image_sent_kb} KB and inspected with ${trace.plan === "P_VISION_LARGE" ? "high-detail vision reasoning" : "our fast vision model"}.`,
+      narrative: `Your image was compressed locally to ${trace.image_sent_kb} KB and inspected with ${visLabel}.`,
       outcome: trace.under_sla ? "passed" : "warning",
     };
   }
@@ -441,7 +420,7 @@ export function mapTraceToTimeline(trace: TelemetryTrace): HumanTimelineDag {
     outcome: gates.web_triggered ? "info" : "skipped",
     durationLabel: fmtDur(gates.web_latency_ms),
     whatHappened: gates.web_triggered
-      ? `The local freshness gate scored web likelihood at ${pWebPct}%, so KAIRO launched Tavily web search right away alongside the cloud router.`
+      ? `The local freshness gate scored web likelihood at ${pWebPct}%, so KAIRO launched live web search right away alongside the cloud router.`
       : `Freshness scoring came back at ${pWebPct}%, confirming your prompt does not rely on live news, prices, or current events. Web search stayed off.`,
     whyChosen: gates.web_triggered
       ? "Starting web search at the exact same moment as intent analysis hides search latency instead of adding another second of serial wait."
@@ -500,6 +479,8 @@ export function mapTraceToTimeline(trace: TelemetryTrace): HumanTimelineDag {
   // -----------------------------------------------------------------------
   const clefCall = trace.calls.find((c) => c.role === "router");
   const webCall = trace.calls.find((c) => c.role === "web_search");
+  const routerLabel = humanizeRouterName(clefCall?.model || trace.router_model);
+  const webProviderLabel = humanizeSearchProvider(webCall);
   const kbHits = trace.citations.filter((c) => c.kind === "kb");
   const webResults = (trace.tool_outputs?.web_results as Array<{ title?: string }> | undefined) || [];
   const calcHits = (trace.tool_outputs?.calc_hits as unknown[] | undefined) || [];
@@ -529,7 +510,7 @@ export function mapTraceToTimeline(trace: TelemetryTrace): HumanTimelineDag {
       badge: "Saved ~250 ms",
       outcome: "skipped",
       durationLabel: "0 ms",
-      whatHappened: "Stage 1 already cleared this as safe and straightforward, so KAIRO bypassed the Cloudflare Clef intent analyzer completely.",
+      whatHappened: "Stage 1 already cleared this as safe and straightforward, so KAIRO bypassed the cloud intent analyzer completely.",
       whyChosen: "Cutting out an extra network hop shaves roughly a quarter-second off response time and removes router fees on direct questions.",
       metrics: [
         { label: "Latency saved", value: "~250 ms" },
@@ -590,10 +571,10 @@ export function mapTraceToTimeline(trace: TelemetryTrace): HumanTimelineDag {
           durationLabel: fmtDur(clefDur),
           whatHappened:
             trace.plan === "P1_VOI_CLARIFY"
-              ? `Clef-Omni scored missing context at ${Math.round(sig.irreducible_ambiguity * 100)}%, spotting that vital details were absent before generation started.`
+              ? `${routerLabel} scored missing context at ${Math.round(sig.irreducible_ambiguity * 100)}%, spotting that vital details were absent before generation started.`
               : sig.high_risk >= 0.55 || sig.trap_risk >= 0.5
-                ? `Clef-Omni flagged elevated stakes (${Math.round(sig.high_risk * 100)}% risk, ${sig.complexity_choice} difficulty) in ${fmtDur(clefDur)} and escalated the plan to parallel cross-model checking.`
-                : `Clef-Omni scored difficulty (${sig.complexity_choice}), safety risk (${Math.round(sig.high_risk * 100)}%), and tool requirements in one ${fmtDur(clefDur)} pass.`,
+                ? `${routerLabel} flagged elevated stakes (${Math.round(sig.high_risk * 100)}% risk, ${sig.complexity_choice} difficulty) in ${fmtDur(clefDur)} and escalated the plan to parallel cross-model checking.`
+                : `${routerLabel} scored difficulty (${sig.complexity_choice}), safety risk (${Math.round(sig.high_risk * 100)}%), and tool requirements in one ${fmtDur(clefDur)} pass.`,
           whyChosen: "Scoring risk and ambiguity up front keeps small cheap models on routine questions while making sure medical, safety, or tricky prompts always earn verification.",
           metrics: [
             { label: "Safety risk", value: `${Math.round(sig.high_risk * 100)}%` },
@@ -632,7 +613,7 @@ export function mapTraceToTimeline(trace: TelemetryTrace): HumanTimelineDag {
           ? "Web search returned external snippets, and Prompt Guard caught hidden injection text inside one page before any model could read it."
           : cancelled
             ? "Speculative search ran while routing checked the prompt, then KAIRO discarded the results because asking for your missing details mattered first."
-            : `Tavily fetched ${srcCount} current web source${srcCount === 1 ? "" : "s"} ${speculative ? "in parallel with routing" : "right after routing"} and cleared every snippet through Prompt Guard.`,
+            : `${webProviderLabel} fetched ${srcCount} current web source${srcCount === 1 ? "" : "s"} ${speculative ? "in parallel with routing" : "right after routing"} and cleared every snippet through Prompt Guard.`,
         whyChosen: speculative
           ? "Running web search alongside the router hides external lookup latency, and scanning snippets keeps untrusted page content from steering the model."
           : "Fetching live pages anchors the answer in current sources rather than outdated model weights.",
@@ -801,7 +782,7 @@ export function mapTraceToTimeline(trace: TelemetryTrace): HumanTimelineDag {
   // -----------------------------------------------------------------------
   // Stage 3: Generating & Cross-Checking the Answer
   // -----------------------------------------------------------------------
-  const llmCalls = trace.calls.filter((c) => c.provider === "groq" || c.provider === "openrouter");
+  const llmCalls = trace.calls.filter((c) => isLlmProvider(c.provider));
   const primaryCall = llmCalls.find((c) => c.role === "primary" || c.role === "primary_hedge");
   const verifierCall = llmCalls.find((c) => c.role === "verifier");
   const adjudicatorCall = llmCalls.find((c) => c.role === "adjudicator" || c.role === "escalated");
@@ -866,7 +847,7 @@ export function mapTraceToTimeline(trace: TelemetryTrace): HumanTimelineDag {
         badge: "Hedge triggered",
         outcome: "warning",
         durationLabel: fmtDur(hedgeWaitMs),
-        whatHappened: `The initial 120B call waited ${fmtDur(hedgeWaitMs)} without completing, so KAIRO automatically launched our faster backup model to race it to completion.`,
+        whatHappened: `The initial primary call waited ${fmtDur(hedgeWaitMs)} without completing, so KAIRO automatically launched our faster backup model to race it to completion.`,
         whyChosen: "Racing a fast backup prevents occasional upstream slowdowns from pushing answers past the 2-second SLA.",
         metrics: [{ label: "Wait before backup", value: fmtDur(hedgeWaitMs) }],
       };

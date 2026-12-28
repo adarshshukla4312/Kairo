@@ -2,6 +2,8 @@ import { useEffect, useState, type KeyboardEvent } from "react";
 import { ArrowUp, CaretDown, Play } from "@phosphor-icons/react";
 import { fetchBenchmarksReport, runMiniBenchmark } from "../../api/client";
 import { getPlanLabel } from "../../lib/dagMapper";
+import { humanizeModelName } from "../../lib/modelLabels";
+import { MarkdownMessage } from "../ui/MarkdownMessage";
 import type { ExecutionPlan } from "../../types/kairo";
 
 type BenchmarkTab = "pipeline" | "gates";
@@ -62,6 +64,44 @@ interface PipelineLiveReport {
   };
   categories?: PipelineCategorySummary[];
   queries?: TestedQueryRow[];
+}
+
+interface V5BaselineSummary {
+  name?: string;
+  created_at?: string;
+  router_model?: string;
+  n_traces?: number;
+  under_sla_pct?: number;
+  wall_ms?: {
+    mean_ms?: number;
+    p50_ms?: number;
+    p95_ms?: number;
+    error_count?: number;
+  };
+  cost?: {
+    total_equiv_usd?: number;
+    llm_usd?: number;
+    router_usd?: number;
+    search_usd?: number;
+  };
+  tokens?: {
+    mean_tokens?: number;
+    retries_429_total?: number;
+  };
+}
+
+interface CurrentStackInfo {
+  decision_provider?: string;
+  router_model?: string;
+  fast_model?: string;
+  fast_fallback_model?: string;
+  reason_model?: string;
+  reason_fallback_model?: string;
+  verifier_model?: string;
+  vision_model?: string;
+  stt_model?: string;
+  web_search_primary?: string;
+  web_search_fallback?: string;
 }
 
 interface GateSplitMetrics {
@@ -150,6 +190,8 @@ export function BenchmarksView() {
   };
 
   const pipelineLive = (report?.pipeline_live as PipelineLiveReport | undefined) ?? {};
+  const v5Baseline = (report?.v5_baseline as V5BaselineSummary | undefined) ?? undefined;
+  const currentStack = (report?.current_stack as CurrentStackInfo | undefined) ?? undefined;
   const summaries = pipelineLive.summaries;
   const testedQueries = pipelineLive.queries ?? [];
   const categoryList = ["All", ...Array.from(new Set(testedQueries.map((q) => q.category)))];
@@ -161,9 +203,15 @@ export function BenchmarksView() {
   const webGate = embRouters.web_gate;
 
   const pipelineRows: Array<{ key: string; label: string; sub: string; data?: PipelineSummaryRow; highlight?: boolean }> = [
-    { key: "small", label: "Always-Small", sub: pipelineLive.small_model ?? "gpt-oss-20b", data: summaries?.always_small },
-    { key: "large", label: "Always-Large", sub: pipelineLive.large_model ?? "deepseek-chat-v3-0324", data: summaries?.always_large },
-    { key: "kairo", label: "KAIRO Adaptive", sub: "adaptive routing + RAG + verify", data: summaries?.kairo_adaptive, highlight: true },
+    { key: "small", label: "Always-Small", sub: humanizeModelName(pipelineLive.small_model ?? "openai/gpt-oss-20b"), data: summaries?.always_small },
+    { key: "large", label: "Always-Large", sub: humanizeModelName(pipelineLive.large_model ?? "deepseek/deepseek-chat-v3-0324"), data: summaries?.always_large },
+    {
+      key: "kairo",
+      label: "KAIRO Adaptive (v4 historical)",
+      sub: "adaptive routing + RAG + verify (Dec 8 run)",
+      data: summaries?.kairo_adaptive,
+      highlight: true,
+    },
   ];
 
   const tabs: Array<{ id: BenchmarkTab; label: string; title: string; blurb: string }> = [
@@ -287,7 +335,9 @@ export function BenchmarksView() {
                         </p>
                         <div>
                           <p className="text-[12px] text-[#828794]">Answer</p>
-                          <p className="mt-1 max-w-[72ch] break-words [overflow-wrap:anywhere] leading-[1.6] text-[#eceef2]">{c.answer}</p>
+                          <div className="mt-1 max-w-[72ch] text-[13px] leading-[1.6] text-[#eceef2]">
+                            <MarkdownMessage content={c.answer} />
+                          </div>
                         </div>
                         <dl className="font-mono-tabular grid max-w-[640px] grid-cols-2 gap-x-6 gap-y-1.5 text-[12px] sm:grid-cols-3">
                           <div className="min-w-0"><dt className="text-[#6d7280]">Stop reason</dt><dd className="break-words [overflow-wrap:anywhere] text-[#d2d6df]">{c.stop_reason}</dd></div>
@@ -308,7 +358,7 @@ export function BenchmarksView() {
                             <ul className="font-mono-tabular mt-1 space-y-1 text-[12px] text-[#a6aab4]">
                               {c.calls.map((call, i) => (
                                 <li key={i} className="break-words [overflow-wrap:anywhere]">
-                                  {call.role} · {call.model.split("/").pop()} · {call.wall_ms.toFixed(0)} ms{call.ok ? "" : " · failed"}
+                                  {call.role} · {humanizeModelName(call.model)} · {call.wall_ms.toFixed(0)} ms{call.ok ? "" : " · failed"}
                                 </li>
                               ))}
                             </ul>
@@ -389,7 +439,95 @@ export function BenchmarksView() {
         {/* PIPELINE BENCHMARKS */}
         {activeTab === "pipeline" && (
           <div className="space-y-6">
+            {/* Active Production Stack (v5) & Verified 34-Query Run */}
+            {(currentStack || v5Baseline?.n_traces) && (
+              <div className="space-y-4 rounded-[12px] border border-[#242834] bg-[#141518]/90 p-4 sm:p-5">
+                <div className="flex flex-wrap items-baseline justify-between gap-2">
+                  <div>
+                    <h3 className="text-[14.5px] font-semibold text-[#f5f6f8]">
+                      Active Production Stack (v5)
+                    </h3>
+                    <p className="mt-0.5 text-[12.5px] text-[#828794]">
+                      Live routing, failover, vision, STT, and search stack powering KAIRO right now.
+                    </p>
+                  </div>
+                  {v5Baseline?.n_traces && (
+                    <span className="font-mono-tabular rounded-full border border-[#33d17a]/30 bg-[#10281c] px-2.5 py-0.5 text-[11.5px] font-medium text-[#33d17a]">
+                      {v5Baseline.under_sla_pct?.toFixed(1)}% under 2s · n={v5Baseline.n_traces}
+                    </span>
+                  )}
+                </div>
+
+                {v5Baseline?.wall_ms && (
+                  <dl className="font-mono-tabular grid grid-cols-2 gap-x-6 gap-y-2.5 border-y border-[#1f222a] py-3 text-[12px] sm:grid-cols-4">
+                    <div>
+                      <dt className="font-sans text-[11px] text-[#6d7280]">Mean latency</dt>
+                      <dd className="mt-0.5 text-[14px] text-[#f5f6f8]">{fmtMs(v5Baseline.wall_ms.mean_ms)}</dd>
+                    </div>
+                    <div>
+                      <dt className="font-sans text-[11px] text-[#6d7280]">p50 / p95</dt>
+                      <dd className="mt-0.5 text-[14px] text-[#f5f6f8]">
+                        {fmtMs(v5Baseline.wall_ms.p50_ms)} / {fmtMs(v5Baseline.wall_ms.p95_ms)}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="font-sans text-[11px] text-[#6d7280]">429 failovers caught</dt>
+                      <dd className="mt-0.5 text-[14px] text-[#f5f6f8]">
+                        {Math.round(v5Baseline.tokens?.retries_429_total ?? 0)} · {v5Baseline.wall_ms.error_count ?? 0} errors
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="font-sans text-[11px] text-[#6d7280]">Incurred cost ({v5Baseline.n_traces} runs)</dt>
+                      <dd className="mt-0.5 text-[14px] text-[#f5f6f8]">
+                        ${(v5Baseline.cost?.total_equiv_usd ?? 0).toFixed(5)}
+                      </dd>
+                    </div>
+                  </dl>
+                )}
+
+                {currentStack && (
+                  <dl className="grid gap-x-6 gap-y-2 text-[12.5px] sm:grid-cols-2 lg:grid-cols-3">
+                    <div>
+                      <dt className="text-[11px] text-[#6d7280]">Stage-1 Router</dt>
+                      <dd className="text-[#e5e7ec]">{humanizeModelName(currentStack.router_model ?? "@cf/cloudflare/clef-omni")}</dd>
+                    </div>
+                    <div>
+                      <dt className="text-[11px] text-[#6d7280]">Fast LLM + Failover</dt>
+                      <dd className="text-[#e5e7ec]">
+                        {humanizeModelName(currentStack.fast_model ?? "qwen/qwen3.8-27b")} →{" "}
+                        {humanizeModelName(currentStack.fast_fallback_model ?? "sarvam-105b-conversations")}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-[11px] text-[#6d7280]">Reasoning LLM + Failover</dt>
+                      <dd className="text-[#e5e7ec]">
+                        {humanizeModelName(currentStack.reason_model ?? "openai/gpt-oss-120b")} →{" "}
+                        {humanizeModelName(currentStack.reason_fallback_model ?? "deepseekv4.1-flash-1017-interactive")}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-[11px] text-[#6d7280]">Cross-Family Verifier</dt>
+                      <dd className="text-[#e5e7ec]">{humanizeModelName(currentStack.verifier_model ?? "sarvam-105b-conversations")}</dd>
+                    </div>
+                    <div>
+                      <dt className="text-[11px] text-[#6d7280]">Multimodal Vision</dt>
+                      <dd className="text-[#e5e7ec]">{humanizeModelName(currentStack.vision_model ?? "deepseekv4.1-flash-1214")}</dd>
+                    </div>
+                    <div>
+                      <dt className="text-[11px] text-[#6d7280]">Web Search & Live STT</dt>
+                      <dd className="text-[#e5e7ec]">
+                        {humanizeModelName(currentStack.web_search_primary ?? "firecrawl-instant")} (→{" "}
+                        {humanizeModelName(currentStack.web_search_fallback ?? "tavily-fast")}) ·{" "}
+                        {humanizeModelName(currentStack.stt_model ?? "deepgram:nova-3")}
+                      </dd>
+                    </div>
+                  </dl>
+                )}
+              </div>
+            )}
+
             <p className="max-w-[72ch] text-[13.5px] leading-[1.65] text-[#a6aab4]">
+              Historical head-to-head comparison (Dec 8, 2026 v4 suite):{" "}
               <span className="text-[#f5f6f8]">Always-Small</span> and <span className="text-[#f5f6f8]">Always-Large</span> send the
               prompt straight to one model, with no retrieval or verification.{" "}
               <span className="text-[#f5f6f8]">KAIRO Adaptive</span> adds local safety gates, intent routing, log and document RAG, web
@@ -633,9 +771,9 @@ export function BenchmarksView() {
                                       <div className="mt-1">
                                         <Verdict passed={r.passed} />
                                       </div>
-                                      <p className={`mt-2 max-w-[48ch] break-words [overflow-wrap:anywhere] text-[13px] leading-[1.6] ${strong ? "text-[#eceef2]" : "text-[#a6aab4]"}`}>
-                                        {r.answer}
-                                      </p>
+                                      <div className={`mt-2 max-w-[48ch] text-[13px] leading-[1.6] ${strong ? "text-[#eceef2]" : "text-[#a6aab4]"}`}>
+                                        <MarkdownMessage content={r.answer} />
+                                      </div>
                                     </div>
                                   ))}
                                 </div>

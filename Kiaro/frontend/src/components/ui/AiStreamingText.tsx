@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { MarkdownMessage, normalizeMarkdown } from "./MarkdownMessage";
 
 interface AiStreamingTextProps {
   text: string;
@@ -9,29 +10,44 @@ interface AiStreamingTextProps {
   className?: string;
 }
 
+/**
+ * Splits normalized Markdown so inline bold/code/link/math spans reveal atomically
+ * without flashing raw `**`, `` ` ``, or `$...\times...$` markers mid-stream.
+ */
+function tokenizeMarkdownStream(text: string): string[] {
+  const tokens: string[] = [];
+  const pattern = /(\$\$[\s\S]+?\$\$|(?<!\\)\$[^$\n]+?(?<!\\)\$|\*\*[^*\n]+\*\*|`[^`\n]+`|\[[^\]\n]+\]\([^)\n]+\)|\s+|[^\s]+)/g;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(text)) !== null) {
+    tokens.push(match[0]);
+  }
+  return tokens.length > 0 ? tokens : [text];
+}
+
 export function AiStreamingText({
   text,
   mode = "word",
-  speed = 18,
+  speed = 16,
   animate = true,
   onComplete,
   className = "",
 }: AiStreamingTextProps) {
-  const [displayed, setDisplayed] = useState(animate ? "" : text);
+  const normalized = useMemo(() => normalizeMarkdown(text), [text]);
+  const [displayed, setDisplayed] = useState(animate ? "" : normalized);
   const [isComplete, setIsComplete] = useState(!animate);
   const onCompleteRef = useRef(onComplete);
   onCompleteRef.current = onComplete;
 
   useEffect(() => {
     const prefersReduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    if (!animate || prefersReduced || !text) {
-      setDisplayed(text);
+    if (!animate || prefersReduced || !normalized) {
+      setDisplayed(normalized);
       setIsComplete(true);
       onCompleteRef.current?.();
       return;
     }
 
-    const tokens = mode === "word" ? text.split(/(\s+)/) : Array.from(text);
+    const tokens = mode === "word" ? tokenizeMarkdownStream(normalized) : Array.from(normalized);
     let idx = 0;
     let lastTime = performance.now();
     let rafId = 0;
@@ -56,22 +72,22 @@ export function AiStreamingText({
 
     rafId = requestAnimationFrame(step);
     return () => cancelAnimationFrame(rafId);
-  }, [text, mode, speed, animate]);
+  }, [normalized, mode, speed, animate]);
 
   return (
-    <span
+    <div
       data-slot="ai-streaming-text"
       role="status"
       aria-live="polite"
-      className={`break-words [overflow-wrap:anywhere] ${className}`.trim()}
+      className={`min-w-0 break-words [overflow-wrap:anywhere] ${className}`.trim()}
     >
-      {displayed}
+      <MarkdownMessage content={displayed} />
       {!isComplete && (
         <span
           aria-hidden="true"
-          className="ml-0.5 inline-block h-[1.1em] w-[2px] animate-pulse bg-[#638cff] align-middle"
+          className="mt-1.5 inline-block h-[3px] w-4 animate-pulse rounded-full bg-[#638cff]"
         />
       )}
-    </span>
+    </div>
   );
 }

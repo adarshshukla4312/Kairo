@@ -1,5 +1,11 @@
 import type { ExecutionPlan, TelemetryTrace } from "../types/kairo";
 import type { StageOutcome } from "../components/ui/execution-stage";
+import {
+  humanizeModelName,
+  humanizeRouterName,
+  humanizeSearchProvider,
+  isLlmProvider,
+} from "./modelLabels";
 
 export interface StageDetailMetric {
   label: string;
@@ -102,19 +108,6 @@ function humanizeVeto(reason: string | null): string {
   if (reason.includes("length")) return "Longer query — full router required";
   if (reason.includes("stt")) return "Uncertain speech transcript — full router required";
   return "Routed to full intent analyzer";
-}
-
-function humanizeModelName(model: string): string {
-  if (model.includes("deepseek-chat-v3")) return "DeepSeek V3 685B (OpenRouter)";
-  if (model.includes("gpt-4.1")) return "OpenAI GPT-4.1 (OpenRouter)";
-  if (model.includes("gpt-oss-120b")) return "OpenAI 120B (Deep Reasoner)";
-  if (model.includes("gpt-oss-20b")) return "OpenAI 20B (Fast Small)";
-  if (model.includes("qwen3.8-27b")) return "Qwen 3.8 27B (Fast / Vision)";
-  if (model.includes("deepseek-v4.1")) return "DeepSeek V4.1 Flash";
-  if (model.includes("deepseek-v4-flash-vision")) return "DeepSeek V4 Vision";
-  if (model.includes("clef-omni")) return "Clef-Omni Intent Router";
-  if (model.includes("tavily")) return "Tavily Live Web Search";
-  return model;
 }
 
 function formatSigned(val: number): string {
@@ -259,7 +252,7 @@ function buildReliabilityStage(trace: TelemetryTrace): MappedStage {
 
 function mapBaselineTraceToStages(trace: TelemetryTrace, baselineArch: string): MappedStage[] {
   if (baselineArch === "FIXED_LARGE_DIRECT") {
-    const primaryCall = trace.calls.find((c) => c.provider === "groq" || c.provider === "openrouter");
+    const primaryCall = trace.calls.find((c) => isLlmProvider(c.provider));
     return [
       {
         id: "stage-1",
@@ -274,7 +267,7 @@ function mapBaselineTraceToStages(trace: TelemetryTrace, baselineArch: string): 
       {
         id: "stage-2",
         iconKey: "brain",
-        title: `Stage 2: Large Model · ${primaryCall ? humanizeModelName(primaryCall.model) : "DeepSeek V3 685B (OpenRouter)"}`,
+        title: `Stage 2: Large Model · ${primaryCall ? humanizeModelName(primaryCall.model) : "Baseline Large Model"}`,
         verdict: primaryCall?.ok ? "Single unverified pass → Output" : `Error: ${primaryCall?.error || "failed"}`,
         outcome: primaryCall?.ok ? "info" : "blocked",
         durationMs: primaryCall?.wall_ms ?? trace.wall_ms,
@@ -339,21 +332,23 @@ function mapBaselineTraceToStages(trace: TelemetryTrace, baselineArch: string): 
   const routerCall = trace.calls.find((c) => c.role === "router");
   const webCall = trace.calls.find((c) => c.role === "web_search");
   const webResults = (trace.tool_outputs?.web_results as unknown[] | undefined) || [];
+  const routerLabel = humanizeRouterName(routerCall?.model);
+  const webProviderLabel = humanizeSearchProvider(webCall);
   stages.push({
     id: "stage-2",
     iconKey: "path",
     title: "Stage 2: Serial Routing & Retrieval",
     verdict: routerCall
-      ? `Serial Clef router${webCall ? " + serial web search" : ""}`
+      ? `Serial ${routerLabel}${webCall ? ` + serial ${webProviderLabel}` : ""}`
       : webCall
-      ? `No router · Serial web search (${webResults.length} sources)`
+      ? `No router · Serial ${webProviderLabel} (${webResults.length} sources)`
       : `Skipped · Fixed ${BASELINE_PLAN_LABELS[baselineArch] ?? baselineArch}`,
     outcome: routerCall || webCall ? "info" : "skipped",
     durationMs: (routerCall?.wall_ms ?? 0) + (webCall?.wall_ms ?? 0),
     summary: routerCall
-      ? "Waited for Clef-Omni to finish before deciding whether to run web search or escalate."
+      ? `Waited for ${routerLabel} to finish before deciding whether to run web search or escalate.`
       : webCall
-      ? "Ran Tavily web search sequentially before calling the LLM."
+      ? `Ran ${webProviderLabel} web search sequentially before calling the LLM.`
       : "Fixed pipeline uses a hardcoded model tier without adaptive routing.",
   });
 
@@ -367,14 +362,14 @@ function mapBaselineTraceToStages(trace: TelemetryTrace, baselineArch: string): 
     durationMs: 0,
     summary:
       baselineArch === "FIXED_SMALL"
-        ? "Always routes every query to a single small model (openai/gpt-oss-20b) with no verification."
+        ? "Always routes every query to a single small model (GPT-OSS 20B) with no verification."
         : baselineArch === "OLD_SERIAL_KAIRO"
         ? "Legacy serial pipeline: runs routing, generation, escalation, and verification one after another."
-        : "Always runs the large 120B reasoner at medium effort followed sequentially by a 27B verifier.",
+        : "Always runs the large 120B reasoner followed sequentially by a fast verifier.",
   });
 
   // Stage 4: Sequential Model Execution
-  const llmCalls = trace.calls.filter((c) => c.provider === "groq" || c.provider === "openrouter");
+  const llmCalls = trace.calls.filter((c) => isLlmProvider(c.provider));
   const serialChildren: MappedStage[] = llmCalls.map((c, i) => ({
     id: `s4-serial-${i}`,
     iconKey: c.role === "verifier" ? "check" : "brain",
@@ -628,7 +623,7 @@ export function mapTraceToStages(trace: TelemetryTrace): MappedStage[] {
   // -------------------------------------------------------------------------
   // Stage 4: Generating & Verifying Response (with parallel children if P4)
   // -------------------------------------------------------------------------
-  const llmCalls = trace.calls.filter((c) => c.provider === "groq" || c.provider === "openrouter");
+  const llmCalls = trace.calls.filter((c) => isLlmProvider(c.provider));
   const primaryCall = llmCalls.find((c) => c.role === "primary" || c.role === "primary_hedge");
   const verifierCall = llmCalls.find((c) => c.role === "verifier");
   const adjudicatorCall = llmCalls.find((c) => c.role === "adjudicator" || c.role === "escalated");

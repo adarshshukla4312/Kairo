@@ -13,10 +13,15 @@
     "@phosphor-icons/react": "^2.1.7",
     "@radix-ui/react-collapsible": "^1.2.3",
     "clsx": "^2.1.1",
+    "katex": "^0.19.4",
     "lucide-react": "^1.89.0",
     "motion": "^15.0.1",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
+    "react-markdown": "^10.1.0",
+    "rehype-katex": "^7.0.1",
+    "remark-gfm": "^4.0.1",
+    "remark-math": "^6.0.0",
     "tailwind-merge": "^3.7.3"
   },
   "devDependencies": {
