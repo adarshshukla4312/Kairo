@@ -357,3 +357,69 @@ def test_adaptive_stt_tier1_escalation_to_v3_and_cloudflare_fallback() -> None:
     # Case E: Oversized upload rejected
     with pytest.raises(OverflowError):
         AdaptiveSTTEngine(fast_hub).transcribe(b"\x00" * (MAX_AUDIO_BYTES + 1))
+
+
+def test_deepgram_primary_keyterms_and_fallback() -> None:
+    from app.audio.stt import build_deepgram_keyterms
+
+    terms = build_deepgram_keyterms(
+        kb_titles=["Checkout API 502 OOMKilled", "Campus ADA CART Policy"],
+        hint="live camera",
+        max_terms=25,
+    )
+    assert "live camera" in terms
+    assert "KAIRO" in terms
+    assert any("Checkout" in t for t in terms)
+
+    class FakeDeepgramHub:
+        def __init__(self, dg_resp: dict[str, Any] | Exception, turbo_resp: dict[str, Any] | None = None) -> None:
+            self._dg = dg_resp
+            self._turbo = turbo_resp
+            self.dg_calls = 0
+            self.groq_calls = 0
+
+        def deepgram_configured(self) -> bool:
+            return True
+
+        def call_deepgram_stt(self, audio_bytes: bytes, *, content_type: str, language: str | None, keyterms: list[str] | None) -> dict[str, Any]:
+            self.dg_calls += 1
+            if isinstance(self._dg, Exception):
+                raise self._dg
+            return self._dg
+
+        def call_groq_stt_verbose(self, audio_bytes: bytes, **kwargs: Any) -> dict[str, Any]:
+            self.groq_calls += 1
+            assert self._turbo is not None
+            return self._turbo
+
+    wav = _make_wav(_speech_burst(lead_s=0.1, speech_s=0.8, trail_s=0.1))
+
+    # Case 1: Deepgram Nova-3 succeeds and skips Groq
+    dg_ok = FakeDeepgramHub({"text": "Check checkout-api status.", "confidence": 0.96, "duration": 0.9, "language": "en"})
+    txt, tel = AdaptiveSTTEngine(dg_ok).transcribe(wav, language="en", kb_titles=["checkout-api postmortem"])
+    assert txt == "Check checkout-api status."
+    assert tel.engine == "deepgram_nova3"
+    assert tel.avg_logprob > -0.10
+    assert dg_ok.dg_calls == 1 and dg_ok.groq_calls == 0
+
+    # Case 2: Silence gate skips Deepgram completely (0 cloud calls)
+    silence = _make_wav(np.zeros(16_000, dtype=np.float32))
+    dg_sil = FakeDeepgramHub({"text": "phantom", "confidence": 0.99, "duration": 1.0, "language": "en"})
+    stxt, stel = AdaptiveSTTEngine(dg_sil).transcribe(silence, language="en")
+    assert stxt == "" and stel.engine == "local_silence_gate"
+    assert dg_sil.dg_calls == 0
+
+    # Case 3: Deepgram error falls back cleanly to Groq Whisper Turbo
+    dg_fail = FakeDeepgramHub(
+        RuntimeError("HTTP 503"),
+        turbo_resp={
+            "language": "en",
+            "duration": 0.8,
+            "text": "Fallback transcript.",
+            "segments": [{"text": "Fallback transcript.", "avg_logprob": -0.12, "no_speech_prob": 0.02, "compression_ratio": 1.0}],
+        },
+    )
+    ftxt, ftel = AdaptiveSTTEngine(dg_fail).transcribe(wav, language="en")
+    assert ftxt == "Fallback transcript."
+    assert ftel.engine == "groq_whisper_turbo"
+    assert dg_fail.dg_calls == 1 and dg_fail.groq_calls == 1

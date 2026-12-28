@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import io
 import logging
+import math
 import re
 import wave
 from dataclasses import dataclass
@@ -440,6 +441,50 @@ def build_stt_prompt(
     return joined
 
 
+def build_deepgram_keyterms(
+    kb_titles: Iterable[str] | None = None,
+    hint: str | None = None,
+    *,
+    max_terms: int = 25,
+) -> list[str]:
+    """Build a short deduplicated list of Deepgram Nova-3 keyterms (1-3 words each)."""
+    seen: set[str] = set()
+    terms: list[str] = []
+
+    def _add(item: str) -> None:
+        cleaned = re.sub(r"[^a-zA-Z0-9\-\s]", " ", item)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        if not cleaned or len(cleaned) < 2:
+            return
+        short = " ".join(cleaned.split()[:3])[:40]
+        key = short.lower()
+        if key in seen or len(terms) >= max_terms:
+            return
+        seen.add(key)
+        terms.append(short)
+
+    if hint:
+        for chunk in re.split(r"[,;]+", hint):
+            _add(chunk)
+
+    for term in _CORE_VOCAB_TERMS:
+        _add(term)
+
+    if kb_titles:
+        for title in kb_titles:
+            if not title:
+                continue
+            for token in re.findall(r"[A-Za-z][A-Za-z0-9\-]{2,}", title):
+                if token.lower() not in {"the", "and", "for", "with", "from", "policy", "guide", "overview", "log", "logs", "notes"}:
+                    _add(token)
+                    if len(terms) >= max_terms:
+                        break
+            if len(terms) >= max_terms:
+                break
+
+    return terms
+
+
 def _is_prompt_echo(text: str, prompt_used: str | None) -> bool:
     """Detect when Whisper hallucinates our own vocabulary prompt on silent/noisy input."""
     if not prompt_used or not text:
@@ -666,22 +711,36 @@ class AdaptiveSTTEngine:
                 "requested_language": req_lang or "auto",
                 "has_hint": bool(hint),
             },
+            inputs={
+                "filename": filename,
+                "content_type": content_type,
+                "input_bytes": len(audio_bytes),
+                "requested_language": req_lang or "auto",
+                "has_hint": bool(hint),
+            },
         ) as sp:
-            with trace_span("stt", "dsp_condition") as dsp_sp:
+            with trace_span(
+                "stt",
+                "dsp_condition",
+                inputs={"filename": filename, "content_type": content_type, "input_bytes": len(audio_bytes)},
+            ) as dsp_sp:
                 conditioned = condition_wav_for_whisper(audio_bytes, filename=filename, content_type=content_type)
-                dsp_sp.set_attributes(
-                    was_wav=conditioned.was_wav,
-                    content_type=conditioned.content_type,
-                    duration_s=conditioned.duration_s,
-                    peak_rms=conditioned.peak_rms,
-                    speech_ratio=conditioned.speech_ratio,
-                    is_silent=conditioned.is_silent,
-                )
+                dsp_out = {
+                    "was_wav": conditioned.was_wav,
+                    "content_type": conditioned.content_type,
+                    "duration_s": conditioned.duration_s,
+                    "peak_rms": conditioned.peak_rms,
+                    "speech_ratio": conditioned.speech_ratio,
+                    "is_silent": conditioned.is_silent,
+                }
+                dsp_sp.set_attributes(**dsp_out)
+                dsp_sp.set_outputs(**dsp_out)
 
             # Short-circuit dead silence locally (0 API calls, 0 hallucinations)
             if conditioned.is_silent:
                 sp.set_status("skipped")
                 sp.set_attributes(engine="local_silence_gate", duration_s=conditioned.duration_s, text_len=0)
+                sp.set_outputs(text="", engine="local_silence_gate", duration_s=conditioned.duration_s, is_silent=True)
                 return "", STTTelemetry(
                     avg_logprob=-1.5,
                     no_speech_prob=0.99,
@@ -695,7 +754,11 @@ class AdaptiveSTTEngine:
                 ), conditioned
 
             # Backward compatibility for simple fake hubs in unit tests that only define call_groq_stt
-            if not hasattr(self._hub, "call_groq_stt_verbose") and hasattr(self._hub, "call_groq_stt"):
+            if (
+                not hasattr(self._hub, "call_deepgram_stt")
+                and not hasattr(self._hub, "call_groq_stt_verbose")
+                and hasattr(self._hub, "call_groq_stt")
+            ):
                 txt, tel = self._hub.call_groq_stt(
                     conditioned.audio_bytes,
                     filename=conditioned.filename,
@@ -707,13 +770,107 @@ class AdaptiveSTTEngine:
             prompt = build_stt_prompt(kb_titles=kb_titles, hint=hint)
             errors: list[str] = []
 
+            # Tier 0 (Primary Cloud): Deepgram Nova-3 with KB keyterms
+            dg_ready = hasattr(self._hub, "call_deepgram_stt") and (
+                not hasattr(self._hub, "deepgram_configured") or self._hub.deepgram_configured()
+            )
+            if dg_ready:
+                try:
+                    keyterms = build_deepgram_keyterms(kb_titles=kb_titles, hint=hint)
+                    with trace_span(
+                        "stt",
+                        "tier1_deepgram_nova3",
+                        attributes={"model": "nova-3", "keyterm_count": len(keyterms)},
+                        inputs={
+                            "model": "nova-3",
+                            "language": req_lang or "multi",
+                            "duration_s": conditioned.duration_s,
+                            "speech_ratio": conditioned.speech_ratio,
+                            "bytes": len(conditioned.audio_bytes),
+                        },
+                    ) as dg_sp:
+                        raw_dg = self._hub.call_deepgram_stt(
+                            conditioned.audio_bytes,
+                            content_type=conditioned.content_type,
+                            language=req_lang,
+                            keyterms=keyterms,
+                        )
+                        dg_txt = clean_transcript(str(raw_dg.get("text") or ""))
+                        dg_conf = max(0.0, min(1.0, float(raw_dg.get("confidence") or 0.0)))
+                        dg_dur = float(raw_dg.get("duration") or conditioned.duration_s or 0.0)
+                        dg_lang = str(raw_dg.get("language") or req_lang or "en").strip().lower()[:12]
+                        filtered_dg = 0
+                        if dg_txt and _STRICT_PHANTOM_RE.match(dg_txt):
+                            dg_txt = ""
+                            filtered_dg = 1
+                        avg_lp = round(math.log(max(dg_conf, 0.05)), 3) if dg_txt else -1.5
+                        nsp = round(0.95 if not dg_txt else max(0.0, (1.0 - dg_conf) * 0.5), 3)
+                        dg_tel = STTTelemetry(
+                            avg_logprob=avg_lp,
+                            no_speech_prob=nsp,
+                            duration_s=round(dg_dur, 2),
+                            engine="deepgram_nova3",
+                            language=dg_lang or "en",
+                            escalated=False,
+                            compression_ratio=1.0,
+                            speech_ratio=round(conditioned.speech_ratio, 3),
+                            filtered_segments=filtered_dg,
+                        )
+                        dg_out = {
+                            "text": dg_txt[:400],
+                            "confidence": round(dg_conf, 4),
+                            "avg_logprob": dg_tel.avg_logprob,
+                            "no_speech_prob": dg_tel.no_speech_prob,
+                            "duration_s": dg_tel.duration_s,
+                            "text_len": len(dg_txt),
+                        }
+                        dg_sp.set_attributes(**{k: v for k, v in dg_out.items() if k != "text"})
+                        dg_sp.set_outputs(**dg_out)
+
+                    if dg_txt and dg_conf >= 0.40:
+                        sp.set_attributes(
+                            engine=dg_tel.engine,
+                            escalated=False,
+                            avg_logprob=dg_tel.avg_logprob,
+                            no_speech_prob=dg_tel.no_speech_prob,
+                            filtered_segments=dg_tel.filtered_segments,
+                            text_len=len(dg_txt),
+                        )
+                        sp.set_outputs(
+                            text=dg_txt[:500],
+                            engine=dg_tel.engine,
+                            language=dg_tel.language,
+                            escalated=False,
+                            duration_s=dg_tel.duration_s,
+                            avg_logprob=dg_tel.avg_logprob,
+                            no_speech_prob=dg_tel.no_speech_prob,
+                            filtered_segments=dg_tel.filtered_segments,
+                        )
+                        return dg_txt, dg_tel, conditioned
+                    errors.append(f"deepgram_low_conf_or_empty(conf={dg_conf:.2f})")
+                    log_event("stt", "deepgram_fallback_to_groq", level=logging.WARNING, conf=round(dg_conf, 3), empty=not dg_txt)
+                except Exception as exc:
+                    errors.append(f"deepgram: {exc}")
+                    log_event("stt", "deepgram_failed", level=logging.WARNING, error=str(exc)[:160])
+
             tier1_result: tuple[str, STTTelemetry] | None = None
             should_escalate = False
 
             # Tier 1: Groq whisper-large-v3-turbo (ultra-fast primary)
             if hasattr(self._hub, "call_groq_stt_verbose"):
                 try:
-                    with trace_span("stt", "tier1_groq_turbo", attributes={"model": "whisper-large-v3-turbo"}) as t1_sp:
+                    with trace_span(
+                        "stt",
+                        "tier1_groq_turbo",
+                        attributes={"model": "whisper-large-v3-turbo"},
+                        inputs={
+                            "model": "whisper-large-v3-turbo",
+                            "language": req_lang or "auto",
+                            "duration_s": conditioned.duration_s,
+                            "speech_ratio": conditioned.speech_ratio,
+                            "bytes": len(conditioned.audio_bytes),
+                        },
+                    ) as t1_sp:
                         raw1 = self._hub.call_groq_stt_verbose(
                             conditioned.audio_bytes,
                             filename=conditioned.filename,
@@ -730,15 +887,18 @@ class AdaptiveSTTEngine:
                             speech_ratio=conditioned.speech_ratio,
                             fallback_duration_s=conditioned.duration_s,
                         )
-                        t1_sp.set_attributes(
-                            avg_logprob=tel1.avg_logprob,
-                            no_speech_prob=tel1.no_speech_prob,
-                            compression_ratio=tel1.compression_ratio,
-                            filtered_segments=tel1.filtered_segments,
-                            should_escalate=should_escalate,
-                            escalate_reason=esc_reason,
-                            text_len=len(txt1),
-                        )
+                        t1_out = {
+                            "text": txt1[:400],
+                            "avg_logprob": tel1.avg_logprob,
+                            "no_speech_prob": tel1.no_speech_prob,
+                            "compression_ratio": tel1.compression_ratio,
+                            "filtered_segments": tel1.filtered_segments,
+                            "should_escalate": should_escalate,
+                            "escalate_reason": esc_reason,
+                            "text_len": len(txt1),
+                        }
+                        t1_sp.set_attributes(**{k: v for k, v in t1_out.items() if k != "text"})
+                        t1_sp.set_outputs(**t1_out)
                     tier1_result = (txt1, tel1)
                 except Exception as exc:
                     errors.append(f"groq_turbo: {exc}")
@@ -748,7 +908,18 @@ class AdaptiveSTTEngine:
                 # Tier 2: Automatic accuracy escalation to full Groq whisper-large-v3
                 if should_escalate:
                     try:
-                        with trace_span("stt", "tier2_groq_large_v3", attributes={"model": "whisper-large-v3"}) as t2_sp:
+                        with trace_span(
+                            "stt",
+                            "tier2_groq_large_v3",
+                            attributes={"model": "whisper-large-v3"},
+                            inputs={
+                                "model": "whisper-large-v3",
+                                "language": req_lang or "auto",
+                                "duration_s": conditioned.duration_s,
+                                "speech_ratio": conditioned.speech_ratio,
+                                "bytes": len(conditioned.audio_bytes),
+                            },
+                        ) as t2_sp:
                             raw2 = self._hub.call_groq_stt_verbose(
                                 conditioned.audio_bytes,
                                 filename=conditioned.filename,
@@ -772,13 +943,16 @@ class AdaptiveSTTEngine:
                                 t1_txt, t1_tel = tier1_result
                                 won_t2 = _candidate_quality_score(txt2, tel2) >= _candidate_quality_score(t1_txt, t1_tel)
                                 winner_txt, winner_tel = (txt2, tel2) if won_t2 else (t1_txt, t1_tel)
-                            t2_sp.set_attributes(
-                                won_quality_ranking=won_t2,
-                                avg_logprob=tel2.avg_logprob,
-                                no_speech_prob=tel2.no_speech_prob,
-                                filtered_segments=tel2.filtered_segments,
-                                text_len=len(txt2),
-                            )
+                            t2_out = {
+                                "text": txt2[:400],
+                                "won_quality_ranking": won_t2,
+                                "avg_logprob": tel2.avg_logprob,
+                                "no_speech_prob": tel2.no_speech_prob,
+                                "filtered_segments": tel2.filtered_segments,
+                                "text_len": len(txt2),
+                            }
+                            t2_sp.set_attributes(**{k: v for k, v in t2_out.items() if k != "text"})
+                            t2_sp.set_outputs(**t2_out)
                         sp.set_attributes(
                             engine=winner_tel.engine,
                             escalated=winner_tel.escalated,
@@ -786,6 +960,16 @@ class AdaptiveSTTEngine:
                             no_speech_prob=winner_tel.no_speech_prob,
                             filtered_segments=winner_tel.filtered_segments,
                             text_len=len(winner_txt),
+                        )
+                        sp.set_outputs(
+                            text=winner_txt[:500],
+                            engine=winner_tel.engine,
+                            language=winner_tel.language,
+                            escalated=winner_tel.escalated,
+                            duration_s=winner_tel.duration_s,
+                            avg_logprob=winner_tel.avg_logprob,
+                            no_speech_prob=winner_tel.no_speech_prob,
+                            filtered_segments=winner_tel.filtered_segments,
                         )
                         return winner_txt, winner_tel, conditioned
                     except Exception as exc:
@@ -812,6 +996,16 @@ class AdaptiveSTTEngine:
                         filtered_segments=t1_tel.filtered_segments,
                         text_len=len(t1_txt),
                     )
+                    sp.set_outputs(
+                        text=t1_txt[:500],
+                        engine=t1_tel.engine,
+                        language=t1_tel.language,
+                        escalated=False,
+                        duration_s=t1_tel.duration_s,
+                        avg_logprob=t1_tel.avg_logprob,
+                        no_speech_prob=t1_tel.no_speech_prob,
+                        filtered_segments=t1_tel.filtered_segments,
+                    )
                     return t1_txt, t1_tel, conditioned
 
             # Tier 3: Cross-provider free fallback to Cloudflare Workers AI
@@ -837,9 +1031,12 @@ class AdaptiveSTTEngine:
                             fallback_duration_s=conditioned.duration_s,
                         )
                         tel_cf = tel_cf.model_copy(update={"escalated": True})
+                        t3_out = {"text": txt_cf[:400], "avg_logprob": tel_cf.avg_logprob, "text_len": len(txt_cf)}
                         t3_sp.set_attributes(text_len=len(txt_cf), avg_logprob=tel_cf.avg_logprob)
+                        t3_sp.set_outputs(**t3_out)
                     sp.set_status("fallback")
                     sp.set_attributes(engine=tel_cf.engine, escalated=True, text_len=len(txt_cf))
+                    sp.set_outputs(text=txt_cf[:500], engine=tel_cf.engine, escalated=True, language=tel_cf.language, duration_s=tel_cf.duration_s)
                     return txt_cf, tel_cf, conditioned
                 except Exception as exc:
                     errors.append(f"cloudflare_stt: {exc}")

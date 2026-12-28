@@ -7,12 +7,24 @@ import json
 import time
 from datetime import datetime, timezone
 from typing import Any, Literal
+from urllib.parse import urlencode, urlparse
 
-from fastapi import APIRouter, File, Form, HTTPException, Request, Response, UploadFile
+import websockets
+from fastapi import (
+    APIRouter,
+    File,
+    Form,
+    HTTPException,
+    Request,
+    Response,
+    UploadFile,
+    WebSocket,
+    WebSocketDisconnect,
+)
 from fastapi.responses import RedirectResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
-from app.audio.stt import MAX_AUDIO_BYTES, AdaptiveSTTEngine
+from app.audio.stt import MAX_AUDIO_BYTES, AdaptiveSTTEngine, build_deepgram_keyterms, normalize_language
 from app.baselines.runners import BaselineRunner
 from app.config import INFISICAL_LOAD_RESULT, Settings
 from app.contracts import (
@@ -34,7 +46,7 @@ from app.media.compress import detect_image_content_type
 from app.media.store import is_valid_audio_id, is_valid_media_id, parse_audio_id_hash, parse_media_id_hash
 from app.telemetry.baseline import build_baseline_snapshot, compare_baselines
 from app.telemetry.logging import ctx_request_id, ctx_run_tag, ctx_session_id, log_event
-from app.telemetry.tracing import new_event_id, submit_traced
+from app.telemetry.tracing import RunSpanRecorder, bind_request_context, new_event_id, submit_traced
 
 
 class RagIngestRequest(BaseModel):
@@ -103,6 +115,7 @@ def build_router(
     hub: Any,
     gates: Any,
     settings: Settings,
+    langsmith_bridge: Any = None,
 ) -> APIRouter:
     router = APIRouter(prefix="/api/v1")
 
@@ -124,6 +137,7 @@ def build_router(
             "telemetry": trace_store.counts(),
             "telemetry_backend": trace_store.backend_info() if hasattr(trace_store, "backend_info") else {"mode": "sqlite"},
             "media_backend": media_store.backend_info() if hasattr(media_store, "backend_info") else {"mode": "memory"},
+            "langsmith": langsmith_bridge.backend_info() if langsmith_bridge is not None else {"enabled": False},
             "secrets_provider": "infisical" if INFISICAL_LOAD_RESULT.enabled else "env",
             "infisical_loaded": INFISICAL_LOAD_RESULT.enabled and INFISICAL_LOAD_RESULT.error is None,
         }
@@ -318,6 +332,158 @@ def build_router(
             },
         )
 
+    @router.websocket("/audio/stream")
+    async def stream_audio_stt(websocket: WebSocket) -> None:
+        """Proxy live 16 kHz linear16 PCM mic audio to Deepgram Nova-3 for real-time interim captions."""
+        origin = websocket.headers.get("origin")
+        host = websocket.headers.get("host")
+        if origin:
+            parsed = urlparse(origin.rstrip("/"))
+            hostname = (parsed.hostname or "").lower()
+            allowed = (
+                (host and parsed.netloc == host)
+                or hostname in ("localhost", "127.0.0.1")
+                or hostname.endswith(".style.dev")
+            )
+            if not allowed:
+                await websocket.close(code=1008, reason="Origin not allowed")
+                return
+
+        api_key = (settings.deepgram_api_key or "").strip()
+        if not api_key or "your_" in api_key.lower():
+            await websocket.accept()
+            await websocket.send_json({"type": "error", "message": "Live transcription not configured."})
+            await websocket.close(code=1011)
+            return
+
+        raw_sr = websocket.query_params.get("sample_rate", "16000")
+        try:
+            sample_rate = max(8000, min(48000, int(raw_sr)))
+        except ValueError:
+            sample_rate = 16000
+        req_lang = normalize_language(websocket.query_params.get("language", "en"))
+
+        await websocket.accept()
+
+        ws_base = (
+            settings.deepgram_base_url.rstrip("/")
+            .replace("https://", "wss://")
+            .replace("http://", "ws://")
+        )
+        qs_pairs: list[tuple[str, str]] = [
+            ("model", settings.deepgram_stt_model),
+            ("encoding", "linear16"),
+            ("sample_rate", str(sample_rate)),
+            ("channels", "1"),
+            ("interim_results", "true"),
+            ("punctuate", "true"),
+            ("smart_format", "true"),
+            ("endpointing", "300"),
+            ("utterance_end_ms", "1000"),
+            ("language", req_lang if req_lang else "multi"),
+        ]
+        if req_lang in ("en", None):
+            kb_titles = rag_store.list_titles() if rag_store is not None and hasattr(rag_store, "list_titles") else None
+            for term in build_deepgram_keyterms(kb_titles=kb_titles, max_terms=20):
+                qs_pairs.append(("keyterm", term))
+        dg_url = f"{ws_base}/v1/listen?{urlencode(qs_pairs, doseq=True)}"
+
+        try:
+            async with websockets.connect(
+                dg_url,
+                additional_headers={"Authorization": f"Token {api_key}"},
+                open_timeout=10,
+                ping_interval=10,
+                ping_timeout=10,
+            ) as dg_ws:
+                await websocket.send_json({"type": "ready", "model": settings.deepgram_stt_model})
+
+                async def client_to_dg() -> None:
+                    try:
+                        while True:
+                            message = await websocket.receive()
+                            if message.get("type") == "websocket.disconnect":
+                                break
+                            audio_chunk = message.get("bytes")
+                            if audio_chunk:
+                                await dg_ws.send(audio_chunk)
+                                continue
+                            text_msg = message.get("text")
+                            if text_msg:
+                                try:
+                                    payload = json.loads(text_msg)
+                                except ValueError:
+                                    continue
+                                msg_type = payload.get("type")
+                                if msg_type == "CloseStream":
+                                    await dg_ws.send(json.dumps({"type": "CloseStream"}))
+                                    break
+                                if msg_type == "KeepAlive":
+                                    await dg_ws.send(json.dumps({"type": "KeepAlive"}))
+                    except WebSocketDisconnect:
+                        pass
+                    except Exception as exc:
+                        log_event("stt.stream", "client_forward_stopped", error=str(exc)[:140])
+                    finally:
+                        try:
+                            await dg_ws.send(json.dumps({"type": "CloseStream"}))
+                        except Exception:
+                            pass
+
+                async def dg_to_client() -> None:
+                    try:
+                        async for raw_msg in dg_ws:
+                            if not isinstance(raw_msg, str):
+                                continue
+                            try:
+                                data = json.loads(raw_msg)
+                            except ValueError:
+                                continue
+                            msg_type = data.get("type")
+                            if msg_type == "Results":
+                                alts = data.get("channel", {}).get("alternatives", [])
+                                if not alts:
+                                    continue
+                                alt = alts[0]
+                                transcript = str(alt.get("transcript", "")).strip()
+                                is_final = bool(data.get("is_final", False))
+                                speech_final = bool(data.get("speech_final", False))
+                                confidence = float(alt.get("confidence", 0.0) or 0.0)
+                                if transcript or speech_final:
+                                    await websocket.send_json(
+                                        {
+                                            "type": "transcript",
+                                            "text": transcript,
+                                            "is_final": is_final,
+                                            "speech_final": speech_final,
+                                            "confidence": round(confidence, 4),
+                                        }
+                                    )
+                            elif msg_type == "UtteranceEnd":
+                                await websocket.send_json({"type": "utterance_end"})
+                    except websockets.ConnectionClosed:
+                        pass
+                    except Exception as exc:
+                        log_event("stt.stream", "dg_forward_stopped", error=str(exc)[:140])
+
+                c2d = asyncio.create_task(client_to_dg())
+                d2c = asyncio.create_task(dg_to_client())
+                done, pending = await asyncio.wait({c2d, d2c}, return_when=asyncio.FIRST_COMPLETED)
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*done, *pending, return_exceptions=True)
+        except Exception as exc:
+            log_event("stt.stream", "upstream_failed", error=str(exc)[:180])
+            try:
+                await websocket.send_json({"type": "error", "message": "Live captions couldn't connect."})
+            except Exception:
+                pass
+        finally:
+            try:
+                await websocket.close()
+            except Exception:
+                pass
+
     @router.post("/audio/transcribe")
     async def transcribe_audio(
         file: UploadFile = File(...),
@@ -330,20 +496,47 @@ def build_router(
             raise HTTPException(status_code=400, detail="Empty audio upload")
         if len(raw) > MAX_AUDIO_BYTES:
             raise HTTPException(status_code=413, detail="Audio upload exceeds 24 MB limit")
-        if not (hasattr(hub, "call_groq_stt_verbose") or hasattr(hub, "call_groq_stt") or hasattr(hub, "call_cloudflare_stt")):
+        if not (
+            hasattr(hub, "call_deepgram_stt")
+            or hasattr(hub, "call_groq_stt_verbose")
+            or hasattr(hub, "call_groq_stt")
+            or hasattr(hub, "call_cloudflare_stt")
+        ):
             raise HTTPException(status_code=501, detail="STT provider unavailable")
         kb_titles = rag_store.list_titles() if rag_store is not None and hasattr(rag_store, "list_titles") else None
         engine = AdaptiveSTTEngine(hub)
+        req_id = ctx_request_id.get()
+        sess_id = ctx_session_id.get()
+        run_tag = ctx_run_tag.get() or settings.kairo_run_tag.strip()
+        stt_trace_id = f"stt_{new_event_id()[3:]}"
+        recorder = RunSpanRecorder(
+            trace_id=stt_trace_id,
+            request_id=req_id,
+            session_id=sess_id,
+            environment=settings.resolved_env,
+            run_tag=run_tag,
+        )
+
+        def _run_stt():
+            with bind_request_context(
+                request_id=recorder.request_id,
+                trace_id=stt_trace_id,
+                session_id=sess_id,
+                environment=settings.resolved_env,
+                run_tag=run_tag,
+                recorder=recorder,
+            ):
+                return engine.transcribe_with_audio(
+                    raw,
+                    filename=file.filename or "audio.webm",
+                    content_type=file.content_type or "audio/webm",
+                    language=language,
+                    kb_titles=kb_titles,
+                    hint=hint,
+                )
+
         try:
-            text, stt, conditioned = await asyncio.to_thread(
-                engine.transcribe_with_audio,
-                raw,
-                filename=file.filename or "audio.webm",
-                content_type=file.content_type or "audio/webm",
-                language=language,
-                kb_titles=kb_titles,
-                hint=hint,
-            )
+            text, stt, conditioned = await asyncio.to_thread(_run_stt)
         except ValueError as exc:
             _record_event(
                 trace_store,
@@ -376,6 +569,23 @@ def build_router(
                 status="error",
                 error=str(exc)[:160],
             )
+            if langsmith_bridge is not None and langsmith_bridge.enabled:
+                langsmith_bridge.enqueue_component_trace(
+                    trace_id=stt_trace_id,
+                    name="kairo.audio.transcribe",
+                    run_type="chain",
+                    started_at=recorder.started_at,
+                    wall_ms=(time.perf_counter() - t0) * 1000.0,
+                    session_id=sess_id,
+                    request_id=recorder.request_id,
+                    environment=settings.resolved_env,
+                    run_tag=run_tag,
+                    inputs={"filename": file.filename or "audio.webm", "bytes": len(raw), "language": language},
+                    outputs={},
+                    spans=recorder.spans(),
+                    tags=["component:stt", "mode:voice"],
+                    error=str(exc)[:300],
+                )
             raise HTTPException(status_code=502, detail=f"STT upstream error: {exc}") from exc
         if settings.should_save_audio and not conditioned.is_silent and hasattr(media_store, "put_audio"):
             try:
@@ -400,12 +610,13 @@ def build_router(
             except Exception as exc:
                 log_event("stt", "audio_archive_failed", error=str(exc)[:140])
 
+        dur_ms = (time.perf_counter() - t0) * 1000.0
         _record_event(
             trace_store,
             settings,
             component="stt",
             operation="transcribe_api",
-            duration_ms=(time.perf_counter() - t0) * 1000.0,
+            duration_ms=dur_ms,
             status="skipped" if stt.engine == "local_silence_gate" else ("fallback" if stt.escalated else "ok"),
             attributes={
                 "engine": stt.engine,
@@ -423,6 +634,29 @@ def build_router(
                 "audio_storage": stt.audio_storage,
             },
         )
+        if langsmith_bridge is not None and langsmith_bridge.enabled:
+            langsmith_bridge.enqueue_component_trace(
+                trace_id=stt_trace_id,
+                name="kairo.audio.transcribe",
+                run_type="chain",
+                started_at=recorder.started_at,
+                wall_ms=dur_ms,
+                session_id=sess_id,
+                request_id=recorder.request_id,
+                environment=settings.resolved_env,
+                run_tag=run_tag,
+                inputs={
+                    "filename": file.filename or "audio.webm",
+                    "content_type": file.content_type or "audio/webm",
+                    "bytes": len(raw),
+                    "language": language,
+                    "has_hint": bool(hint),
+                },
+                outputs={"text": text, **stt.model_dump()},
+                metadata={"stt": stt.model_dump(), "run_tag": run_tag},
+                spans=recorder.spans(),
+                tags=["component:stt", "mode:voice", f"engine:{stt.engine}"],
+            )
         return {"text": text, "stt": stt.model_dump()}
 
     @router.get("/audio/{audio_id}")
@@ -758,16 +992,38 @@ def build_router(
         v3_path = bdir / "benchmark_results_v3.json"
         emb_path = bdir / "final_v2_report.json"
         live_path = bdir / "pipeline_benchmark_live.json"
+        v5_path = bdir / "baselines" / "v5_consolidated_stack.json"
 
         v4 = json.loads(v4_path.read_text(encoding="utf-8")) if v4_path.exists() else {}
         v3 = json.loads(v3_path.read_text(encoding="utf-8")) if v3_path.exists() else {}
         emb = json.loads(emb_path.read_text(encoding="utf-8")) if emb_path.exists() else {}
         live = json.loads(live_path.read_text(encoding="utf-8")) if live_path.exists() else {}
+        v5 = json.loads(v5_path.read_text(encoding="utf-8")) if v5_path.exists() else {}
+        current_stack = {
+            "decision_provider": settings.decision_provider,
+            "router_model": (
+                "@cf/cloudflare/clef-omni"
+                if settings.decision_provider == "cf_clef"
+                else (settings.drex_model if settings.decision_provider == "drex" else "sarvam:clef")
+            ),
+            "llm_primary_provider": settings.llm_primary_provider,
+            "fast_model": "qwen/qwen3.8-27b",
+            "fast_fallback_model": settings.sarvam_fast_model,
+            "reason_model": "openai/gpt-oss-120b",
+            "reason_fallback_model": settings.sarvam_reason_model,
+            "verifier_model": settings.verifier_model,
+            "vision_model": settings.large_vision_model,
+            "stt_model": f"deepgram:{settings.deepgram_stt_model}",
+            "web_search_primary": "firecrawl-instant" if settings.web_search_provider != "tavily" else "tavily-fast",
+            "web_search_fallback": "tavily-fast",
+        }
         return {
             "v4": {"summary": v4.get("summary", {}), "record_count": len(v4.get("records", []))},
             "v3": {"summaries": v3.get("summaries", {})},
             "embedding_routers": emb,
             "pipeline_live": live,
+            "v5_baseline": v5,
+            "current_stack": current_stack,
         }
 
     @router.post("/benchmarks/run")
