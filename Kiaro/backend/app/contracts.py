@@ -302,12 +302,20 @@ class DagNodeState(BaseModel):
     detail: str = ""
 
 
+class ConversationMessage(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(..., max_length=2000)
+    has_images: bool = False
+
+
 class InferRequest(BaseModel):
     query: str = Field(..., min_length=1, max_length=6000)
     input_mode: InputMode = InputMode.TEXT
     policy_mode: PolicyMode = PolicyMode.AUTO
     media_id: str | None = None
     media_ids: list[str] = Field(default_factory=list)
+    recent_media_ids: list[str] = Field(default_factory=list, max_length=3)
+    history: list[ConversationMessage] = Field(default_factory=list, max_length=12)
     has_captured_frame: bool = False
     explicit_image_upload: bool = False
     stt: STTTelemetry | None = None

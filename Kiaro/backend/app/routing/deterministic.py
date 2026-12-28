@@ -59,6 +59,49 @@ _SUBTLE_DEICTIC_RE = re.compile(
     r"\b(this|that|these|those|it|here|there|look|see|show|read|label|bottle|box|page|diagram|sign|screen|color|colour|front|behind|hand)\b",
     re.IGNORECASE,
 )
+_FOLLOWUP_ORDINAL_OR_REF_RE = re.compile(
+    r"(?:"
+    r"^\s*(?:q\.?\s*\d+|#?\d+[a-z]?|[a-d]|[ivx]{1,4})[.)]?\s*$"
+    r"|\b(?:first|second|third|fourth|fifth|sixth|last|next|prev|previous|other|another|remaining|rest|"
+    r"1st|2nd|3rd|4th|5th|6th)\s+(?:one|question|item|problem|part|option|bullet|point|line|row|step|page|section)\b"
+    r"|^\s*(?:the\s+)?(?:first|second|third|fourth|fifth|last|next|previous|other|another|rest|remaining|both|all(?:\s+of\s+them)?)\s*[?.!]*\s*$"
+    r"|\b(?:question|problem|part|item|option|number|no\.?)\s*(?:\d+|[a-d])\b"
+    r"|\bq\.?\s*\d+\b"
+    r"|#\d+\b"
+    r"|\b(?:the\s+above|earlier|same\s+(?:one|thing|question|page|image|photo|document|paper)|"
+    r"all\s+of\s+them|do\s+the\s+rest|answer\s+(?:the\s+)?(?:rest|next|other|remaining|all|both)|"
+    r"solve\s+(?:the\s+)?(?:rest|next|other|remaining|all|both|\d+)|"
+    r"what\s+about|how\s+about|tell\s+me\s+more|explain\s+(?:more|that|this|it|further|again)|"
+    r"more\s+detail|elaborate|continue|go\s+on|keep\s+going|try\s+again|in\s+detail|"
+    r"shorter|simpler|longer|summarize\s+(?:it|that|this)|rewrite\s+(?:it|that|this)|"
+    r"also|instead|and\s+the\s+(?:next|rest|other|last|\d+))\b"
+    r")",
+    re.IGNORECASE,
+)
+_FOLLOWUP_PRONOUN_RE = re.compile(
+    r"\b(?:it|its|this|that|these|those|them|above|previous|earlier|again|same|both|other|another|rest|remaining)\b",
+    re.IGNORECASE,
+)
+
+
+def is_image_followup_query(text: str) -> bool:
+    """Return True if a short/referential query likely refers back to a recently attached image."""
+    clean = re.sub(r"\s+", " ", text or "").strip()
+    if not clean:
+        return False
+    return bool(_FOLLOWUP_ORDINAL_OR_REF_RE.search(clean) or _FOLLOWUP_PRONOUN_RE.search(clean))
+
+
+def is_followup_query(text: str, *, prev_assistant_asked_question: bool = False) -> bool:
+    """Return True if the query depends on prior conversation turns and must not skip context/router."""
+    clean = re.sub(r"\s+", " ", text or "").strip()
+    if not clean:
+        return False
+    if is_image_followup_query(clean):
+        return True
+    if prev_assistant_asked_question and len(clean.split()) <= 4 and not clean.endswith("?"):
+        return True
+    return False
 
 
 def is_high_risk_query(text: str) -> bool:

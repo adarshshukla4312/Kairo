@@ -105,7 +105,7 @@ def _solve_budget_inner(
             return BudgetEnvelope(
                 plan=ExecutionPlan.P_VISION_LARGE,
                 band="B4_CRITICAL" if signals.high_risk >= 0.55 else "B3_BALANCED",
-                max_completion_tokens=280,
+                max_completion_tokens=768,
                 reasoning_effort="none",
                 sla_ms=sla_ms,
                 hedge_after_ms=0.0,
@@ -116,7 +116,7 @@ def _solve_budget_inner(
         return BudgetEnvelope(
             plan=ExecutionPlan.P_VISION_SMALL,
             band="B2_FAST",
-            max_completion_tokens=220,
+            max_completion_tokens=600,
             reasoning_effort="none",
             sla_ms=sla_ms,
             hedge_after_ms=0.0,

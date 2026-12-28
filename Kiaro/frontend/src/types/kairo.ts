@@ -1,6 +1,12 @@
 export type InputMode = "text" | "voice" | "voice_video";
 export type PolicyMode = "auto" | "eco" | "high_assurance";
 
+export interface ConversationMessage {
+  role: "user" | "assistant";
+  content: string;
+  has_images?: boolean;
+}
+
 export type ExecutionPlan =
   | "P0_BLOCK"
   | "P1_VOI_CLARIFY"

@@ -15,6 +15,7 @@ export interface ChatTurn {
   id: string;
   query: string;
   images?: QueryImageThumb[];
+  mediaIds?: string[];
   inputMode?: InputMode;
   stt?: STTTelemetry | null;
   trace?: TelemetryTrace;

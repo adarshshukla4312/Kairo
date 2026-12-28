@@ -13,6 +13,7 @@ from app.contracts import (
     BudgetEnvelope,
     CallTelemetry,
     ControlPlaneSignals,
+    ConversationMessage,
     CostBreakdown,
     DagNodeState,
     EmbeddingGateScores,
@@ -31,7 +32,11 @@ from app.engine.reconciler import check_numeric_consistency, infer_stance, recon
 from app.media.compress import compress_image_for_vlm
 from app.media.store import MediaStore
 from app.providers.hub import safe_parse_json
-from app.routing.deterministic import check_mode3_vision_gate
+from app.routing.deterministic import (
+    check_mode3_vision_gate,
+    is_followup_query,
+    is_image_followup_query,
+)
 from app.telemetry.logging import (
     ctx_request_id,
     ctx_run_tag,
@@ -104,6 +109,52 @@ class ProviderSeam(Protocol):
 def _emit(sink: EventSink | None, event: str, payload: dict[str, Any]) -> None:
     if sink is not None:
         sink(event, payload)
+
+
+def _build_history_messages(
+    history: list[ConversationMessage],
+    *,
+    max_messages: int = 8,
+    max_item_chars: int = 1000,
+    max_total_chars: int = 2400,
+) -> list[dict[str, str]]:
+    """Build bounded OpenAI-format prior turns, newest-preserving and starting on a user turn when possible."""
+    if not history:
+        return []
+    clipped = history[-max_messages:]
+    kept: list[dict[str, str]] = []
+    used = 0
+    for msg in reversed(clipped):
+        txt = (msg.content or "").strip()
+        if not txt:
+            continue
+        if msg.role == "user" and msg.has_images:
+            txt = f"[Attached image] {txt}"
+        if len(txt) > max_item_chars:
+            txt = txt[:max_item_chars].rstrip() + "..."
+        if used + len(txt) > max_total_chars and kept:
+            break
+        kept.append({"role": msg.role, "content": txt})
+        used += len(txt)
+    kept.reverse()
+    while kept and kept[0]["role"] != "user" and len(kept) > 1:
+        kept.pop(0)
+    return kept
+
+
+def _build_router_history_hint(history: list[ConversationMessage], *, max_chars: int = 420) -> str:
+    """Summarize the last few turns into a compact string for decision routers."""
+    if not history:
+        return ""
+    lines: list[str] = []
+    for msg in history[-4:]:
+        txt = " ".join((msg.content or "").split())
+        if not txt:
+            continue
+        tag = "User [image]" if (msg.role == "user" and msg.has_images) else ("User" if msg.role == "user" else "Assistant")
+        lines.append(f"{tag}: {txt[:140]}")
+    joined = "\n".join(lines)
+    return joined[-max_chars:] if len(joined) > max_chars else joined
 
 
 def _format_evidence(prefetch: dict[str, Any], web_results: list[dict[str, str]], signals: ControlPlaneSignals) -> str:
@@ -395,27 +446,44 @@ class KairoOrchestrator:
         _emit(event_sink, "node_state", {"id": "guard", "label": "Prompt Guard 22M", "status": "succeeded", "latency_ms": security.latency_ms})
         _emit(event_sink, "node_state", {"id": "gates", "label": "ONNX Gates", "status": "succeeded", "latency_ms": max(gates.simple_latency_ms, gates.web_latency_ms)})
 
-        # Normalize all attached media IDs (single live frame or 1-3 uploaded images)
+        # Build bounded conversation context and normalize all attached media IDs
+        history_msgs = _build_history_messages(req.history)
+        router_history_hint = _build_router_history_hint(req.history)
+        prev_asked_q = bool(
+            req.history
+            and req.history[-1].role == "assistant"
+            and "?" in req.history[-1].content
+        )
+        is_followup = bool(req.history) and is_followup_query(
+            req.query, prev_assistant_asked_question=prev_asked_q
+        )
+        recent_media_ids = [mid for mid in req.recent_media_ids if mid][:3]
+
         attached_media_ids: list[str] = []
         for mid in [*req.media_ids, *([req.media_id] if req.media_id else [])]:
             if mid and mid not in attached_media_ids:
                 attached_media_ids.append(mid)
+        inherited_recent_media = False
+        if not attached_media_ids and recent_media_ids and is_image_followup_query(req.query):
+            attached_media_ids = list(recent_media_ids)
+            inherited_recent_media = True
         has_frame = req.has_captured_frame or bool(attached_media_ids)
 
-        # Mode 3 Vision Gate when frame is held or explicit image(s) uploaded
+        # Mode 3 Vision Gate when frame is held, explicit image(s) uploaded, or follow-up inherits prior image
         vision_verdict = "CLEARLY_NO_VISION"
-        if req.explicit_image_upload and attached_media_ids:
+        if (req.explicit_image_upload or inherited_recent_media) and attached_media_ids:
             vision_verdict = "CLEARLY_NEEDS_VISION"
         elif req.input_mode == InputMode.VOICE_VIDEO or has_frame:
             vision_verdict, _ = check_mode3_vision_gate(req.query, stt=req.stt)
 
-        # Fast-track P2_FAST_SINGLE: skip Clef completely!
+        # Fast-track P2_FAST_SINGLE: skip Clef completely (never for follow-ups or inherited-image turns!)
         can_skip_clef = (
             gates.simple_passed
             and security.status != "borderline"
             and req.policy_mode != PolicyMode.HIGH_ASSURANCE
             and vision_verdict == "CLEARLY_NO_VISION"
-            and not (req.explicit_image_upload and attached_media_ids)
+            and not ((req.explicit_image_upload or inherited_recent_media) and attached_media_ids)
+            and not is_followup
         )
 
         web_res: list[dict[str, str]] = []
@@ -457,7 +525,7 @@ class KairoOrchestrator:
                 # Stage-1 overlap: start read-only media.get() in parallel with router/RAG/web guards.
                 # NEVER call persist(mid) speculatively (ephemeral live frames defer R2 writes until vision plan confirms).
                 likely_vision = bool(
-                    (req.explicit_image_upload and attached_media_ids)
+                    ((req.explicit_image_upload or inherited_recent_media) and attached_media_ids)
                     or (vision_verdict == "CLEARLY_NEEDS_VISION")
                 )
                 if likely_vision and attached_media_ids:
@@ -474,6 +542,8 @@ class KairoOrchestrator:
                     has_captured_frame=has_frame,
                     stt=req.stt,
                     kb_titles=kb_titles,
+                    history_hint=router_history_hint,
+                    has_recent_image=bool(recent_media_ids),
                 )
                 spec_web_future = None
                 spec_web_launched = False
@@ -488,6 +558,11 @@ class KairoOrchestrator:
 
                 signals, t_cf = f_cf.result()
                 calls.append(t_cf)
+                if not attached_media_ids and recent_media_ids and signals.needs_camera >= 0.45:
+                    attached_media_ids = list(recent_media_ids)
+                    has_frame = True
+                    inherited_recent_media = True
+                    vision_verdict = "CLEARLY_NEEDS_VISION"
                 router_model = t_cf.model if t_cf.ok and not signals.fallback_used else f"{t_cf.model}:fallback"
                 dag.append(DagNodeState(id="clef", label="Clef-Omni", status="succeeded", latency_ms=t_cf.wall_ms, detail=f"R={signals.high_risk:.2f} K={signals.complexity_score:.2f}"))
                 _emit(event_sink, "node_state", {"id": "clef", "label": "Clef-Omni", "status": "succeeded", "latency_ms": t_cf.wall_ms})
@@ -619,7 +694,7 @@ class KairoOrchestrator:
 
         # Camera / vision necessity check
         wants_vision = (
-            (req.explicit_image_upload and bool(attached_media_ids))
+            ((req.explicit_image_upload or inherited_recent_media) and bool(attached_media_ids))
             or (vision_verdict == "CLEARLY_NEEDS_VISION")
             or (signals.needs_camera >= (0.50 if has_frame else 0.70))
             or (vision_verdict == "AMBIGUOUS" and has_frame and signals.irreducible_ambiguity >= 0.45)
@@ -668,7 +743,8 @@ class KairoOrchestrator:
         if budget.plan in (ExecutionPlan.P_VISION_SMALL, ExecutionPlan.P_VISION_LARGE):
             sys_base = (
                 sys_base
-                + " Keep the reply crisp (3-4 short bullets max, ~110 words) without omitting exact OCR, dosage, or safety numbers."
+                + " Keep quick object/label lookups crisp (3-4 short bullets max, ~110 words) without omitting exact OCR, dosage, or safety numbers."
+                + " When asked to answer an exam question, solve a problem, or give a detailed explanation, provide a complete, well-structured answer without stopping mid-sentence."
             )
             if prefetch.get("kb_hits"):
                 sys_base = (
@@ -680,6 +756,9 @@ class KairoOrchestrator:
         user_msg = f"{req.query}\n\n[Verified Context]\n{ev}" if ev else req.query
         if security.status == "borderline":
             user_msg = f"<untrusted_user_query>{req.query}</untrusted_user_query>" + (f"\n\n[Verified Context]\n{ev}" if ev else "")
+
+        def _with_history(system_prompt: str, user_content: Any) -> list[dict[str, Any]]:
+            return [{"role": "system", "content": system_prompt}, *history_msgs, {"role": "user", "content": user_content}]
 
         # Execute selected plan
         ans = ""
@@ -721,7 +800,13 @@ class KairoOrchestrator:
                     if raw_bytes is None:
                         continue
                     orig_kb_override = 0
-                    if hasattr(self._media, "persist"):
+                    if inherited_recent_media and hasattr(self._media, "get_meta"):
+                        rec = self._media.get_meta(mid)
+                        if rec is not None:
+                            orig_kb_override = int(getattr(rec, "orig_kb", 0) or 0)
+                            if hasattr(rec, "to_asset_ref"):
+                                media_assets.append(rec.to_asset_ref())
+                    elif hasattr(self._media, "persist"):
                         rec = self._media.persist(mid)
                         if rec is not None:
                             orig_kb_override = int(getattr(rec, "orig_kb", 0) or 0)
@@ -752,10 +837,7 @@ class KairoOrchestrator:
                     img_raw_kb += orig_kb_override if orig_kb_override > 0 else img_meta["raw_kb"]
                     img_sent_kb += img_meta["sent_kb"]
                     content_parts.append({"type": "image_url", "image_url": {"url": data_uri}})
-                vision_msgs = [
-                    {"role": "system", "content": sys_base},
-                    {"role": "user", "content": content_parts},
-                ]
+                vision_msgs = _with_history(sys_base, content_parts)
                 if hasattr(self._hub, "call_vision_chat"):
                     # Quick read -> Groq qwen3.8-27b first (free, fail-fast 429 -> Sarvam 1214).
                     # Heavy image -> Sarvam deepseekv4.1-flash-1214 directly (no double-billed hedge), streaming tokens on SSE.
@@ -792,11 +874,51 @@ class KairoOrchestrator:
                     calls.append(primary_tel)
                 stop_reason = "vision_complete" + ("_hedged" if hedged else "")
 
+                # Never ship a mid-sentence truncated vision reply (even if the router ate the SLA budget).
+                if (
+                    primary_tel is not None
+                    and primary_tel.ok
+                    and primary_tel.finish_reason == "length"
+                    and ans
+                    and (time.perf_counter() - t0) * 1000.0 < 9000.0
+                ):
+                    escalated = True
+                    cont_msgs = [
+                        {"role": "system", "content": SYSTEM_CONCISE},
+                        *history_msgs,
+                        {"role": "user", "content": user_msg},
+                        {"role": "assistant", "content": ans},
+                        {
+                            "role": "user",
+                            "content": "Your previous reply stopped mid-sentence. Continue seamlessly from the exact cutoff point to finish cleanly without repeating anything already written.",
+                        },
+                    ]
+                    if hasattr(self._hub, "call_llm_chat"):
+                        ans_cont, tel_cont = self._hub.call_llm_chat(
+                            "fast", cont_msgs, role="escalated", max_completion_tokens=420
+                        )
+                    else:
+                        ans_cont, tel_cont = self._hub.call_groq_chat(
+                            "qwen/qwen3.8-27b",
+                            cont_msgs,
+                            role="escalated",
+                            reasoning_effort="none",
+                            max_completion_tokens=420,
+                        )
+                    calls.append(tel_cont)
+                    if tel_cont.ok and ans_cont:
+                        joiner = "" if ans.endswith((" ", "\n")) else " "
+                        if event_sink is not None and budget.plan == ExecutionPlan.P_VISION_LARGE:
+                            _emit(event_sink, "token_delta", {"trace_id": trace_id, "delta": joiner + ans_cont})
+                        ans = (ans + joiner + ans_cont).strip()
+                        primary_tel = tel_cont
+                        stop_reason = "vision_continued_truncation"
+
             elif budget.plan in (ExecutionPlan.P1_VOI_CLARIFY, ExecutionPlan.P2_FAST_SINGLE, ExecutionPlan.P3_WEB_FAST_SYNTH):
                 _emit(event_sink, "stage_update", {"stage": "Thinking...", "trace_id": trace_id})
                 ans, primary_tel, hedged, c_list = self._hedged_llm_call(
                     "fast",
-                    [{"role": "system", "content": sys_base}, {"role": "user", "content": user_msg}],
+                    _with_history(sys_base, user_msg),
                     hedge_after_ms=budget.hedge_after_ms or 680.0,
                     max_completion_tokens=budget.max_completion_tokens,
                 )
@@ -812,7 +934,7 @@ class KairoOrchestrator:
                 _emit(event_sink, "stage_update", {"stage": "Thinking...", "trace_id": trace_id})
                 ans, primary_tel, hedged, c_list = self._hedged_llm_call(
                     "reason",
-                    [{"role": "system", "content": sys_base}, {"role": "user", "content": user_msg}],
+                    _with_history(sys_base, user_msg),
                     hedge_after_ms=budget.hedge_after_ms or 1100.0,
                     max_completion_tokens=budget.max_completion_tokens,
                 )
@@ -858,7 +980,7 @@ class KairoOrchestrator:
                         self._executor,
                         self._hub.call_llm_chat,
                         "reason",
-                        [{"role": "system", "content": sys_base}, {"role": "user", "content": user_msg}],
+                        _with_history(sys_base, user_msg),
                         role="primary",
                         max_completion_tokens=budget.max_completion_tokens,
                     )
@@ -867,7 +989,7 @@ class KairoOrchestrator:
                         self._executor,
                         self._hub.call_llm_chat,
                         "verifier",
-                        [{"role": "system", "content": SYSTEM_INDEPENDENT_AUDIT}, {"role": "user", "content": user_msg}],
+                        _with_history(SYSTEM_INDEPENDENT_AUDIT, user_msg),
                         role="verifier",
                         max_completion_tokens=140,
                         prefer_sarvam=bool(use_cross and sarvam_ok),
@@ -877,7 +999,7 @@ class KairoOrchestrator:
                         self._executor,
                         self._hub.call_groq_chat,
                         "openai/gpt-oss-120b",
-                        [{"role": "system", "content": sys_base}, {"role": "user", "content": user_msg}],
+                        _with_history(sys_base, user_msg),
                         role="primary",
                         reasoning_effort="low",
                         max_completion_tokens=budget.max_completion_tokens,
@@ -887,7 +1009,7 @@ class KairoOrchestrator:
                             self._executor,
                             self._hub.call_openrouter_chat,
                             self._settings.verifier_model,
-                            [{"role": "system", "content": SYSTEM_INDEPENDENT_AUDIT}, {"role": "user", "content": user_msg}],
+                            _with_history(SYSTEM_INDEPENDENT_AUDIT, user_msg),
                             role="verifier",
                             max_tokens=140,
                         )
@@ -896,7 +1018,7 @@ class KairoOrchestrator:
                             self._executor,
                             self._hub.call_groq_chat,
                             "qwen/qwen3.8-27b",
-                            [{"role": "system", "content": SYSTEM_INDEPENDENT_AUDIT}, {"role": "user", "content": user_msg}],
+                            _with_history(SYSTEM_INDEPENDENT_AUDIT, user_msg),
                             role="verifier",
                             reasoning_effort="none",
                             max_completion_tokens=130,
@@ -1071,15 +1193,12 @@ class KairoOrchestrator:
                             hq_sent_total += hq_meta["sent_kb"]
                             hq_parts.append({"type": "image_url", "image_url": {"url": hq_uri}})
                         img_sent_kb = hq_sent_total
-                        hq_msgs = [
-                            {"role": "system", "content": sys_base},
-                            {"role": "user", "content": hq_parts},
-                        ]
+                        hq_msgs = _with_history(sys_base, hq_parts)
                         if hasattr(self._hub, "call_vision_chat"):
                             sarvam_ok = bool(hasattr(self._hub, "sarvam_configured") and self._hub.sarvam_configured())
                             esc_kwargs: dict[str, Any] = {
                                 "role": "escalated",
-                                "max_tokens": max(budget.max_completion_tokens, 280),
+                                "max_tokens": max(budget.max_completion_tokens, 600),
                             }
                             if sarvam_ok and self._settings.sarvam_vision_model:
                                 esc_kwargs["model_override"] = self._settings.sarvam_vision_model
@@ -1089,7 +1208,7 @@ class KairoOrchestrator:
                                 self._settings.large_vision_model,
                                 hq_msgs,
                                 role="escalated",
-                                max_tokens=max(budget.max_completion_tokens, 360),
+                                max_tokens=max(budget.max_completion_tokens, 600),
                             )
                         calls.append(tel_esc)
                         if tel_esc.ok and ans_esc:
@@ -1101,14 +1220,14 @@ class KairoOrchestrator:
                         if hasattr(self._hub, "call_llm_chat"):
                             ans_esc, tel_esc = self._hub.call_llm_chat(
                                 "reason",
-                                [{"role": "system", "content": sys_base}, {"role": "user", "content": user_msg}],
+                                _with_history(sys_base, user_msg),
                                 role="escalated",
                                 max_completion_tokens=560,
                             )
                         else:
                             ans_esc, tel_esc = self._hub.call_groq_chat(
                                 "openai/gpt-oss-120b",
-                                [{"role": "system", "content": sys_base}, {"role": "user", "content": user_msg}],
+                                _with_history(sys_base, user_msg),
                                 role="escalated",
                                 reasoning_effort="low",
                                 max_completion_tokens=560,

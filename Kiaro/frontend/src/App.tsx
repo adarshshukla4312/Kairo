@@ -22,7 +22,7 @@ import {
 } from "./components/kairo/KairoChatDock";
 import { KairoOrb } from "./components/kairo/KairoOrb";
 import { GrainBackdrop } from "./components/ui/GrainBackdrop";
-import type { TelemetryTrace } from "./types/kairo";
+import type { ConversationMessage, TelemetryTrace } from "./types/kairo";
 
 class ErrorBoundary extends Component<{ children: ReactNode }, { hasError: boolean; message: string }> {
   state = { hasError: false, message: "" };
@@ -81,21 +81,72 @@ export default function App() {
 
   const abortRef = useRef<AbortController | null>(null);
   const dockRef = useRef<KairoChatDockHandle | null>(null);
+  const turnsRef = useRef<ChatTurn[]>([]);
+  turnsRef.current = turns;
+
+  const buildConversationContext = (hasNewUpload: boolean): {
+    history: ConversationMessage[];
+    recent_media_ids: string[];
+  } => {
+    const completed = turnsRef.current.filter(
+      (t): t is ChatTurn & { trace: TelemetryTrace } =>
+        Boolean(!t.pending && !t.error && t.trace && !t.trace.blocked && t.trace.answer)
+    );
+    const history: ConversationMessage[] = [];
+    for (const turn of completed.slice(-4)) {
+      const hadImages = Boolean(turn.mediaIds?.length || turn.images?.length || turn.trace.media_assets?.length);
+      history.push({
+        role: "user",
+        content: turn.query.slice(0, 1500),
+        has_images: hadImages,
+      });
+      history.push({
+        role: "assistant",
+        content: turn.trace.answer.slice(0, 1500),
+      });
+    }
+    let recent_media_ids: string[] = [];
+    if (!hasNewUpload) {
+      for (let i = completed.length - 1; i >= Math.max(0, completed.length - 3); i--) {
+        const t = completed[i];
+        const ids =
+          t.mediaIds && t.mediaIds.length > 0
+            ? t.mediaIds
+            : (t.trace.media_assets ?? []).map((a) => a.media_id).filter(Boolean);
+        if (ids.length > 0) {
+          recent_media_ids = ids.slice(0, 3);
+          break;
+        }
+      }
+    }
+    return { history, recent_media_ids };
+  };
 
   const handleSubmit = async (payload: KairoSubmitPayload) => {
     if (isRunning) return;
     const turnId = Math.random().toString(36).slice(2);
-    setTurns((prev) => [
-      ...prev,
+    const attachedMediaIds =
+      payload.media_ids && payload.media_ids.length > 0
+        ? payload.media_ids
+        : payload.media_id
+          ? [payload.media_id]
+          : [];
+    const hasNewUpload = attachedMediaIds.length > 0;
+    const { history, recent_media_ids } = buildConversationContext(hasNewUpload);
+    const nextTurns: ChatTurn[] = [
+      ...turnsRef.current,
       {
         id: turnId,
         query: payload.query,
         images: payload.images,
+        mediaIds: attachedMediaIds.length > 0 ? attachedMediaIds : undefined,
         inputMode: payload.input_mode,
         stt: payload.stt ?? null,
         pending: true,
       },
-    ]);
+    ];
+    turnsRef.current = nextTurns;
+    setTurns(nextTurns);
     setStageText("Routing...");
     setIsRunning(true);
 
@@ -104,7 +155,9 @@ export default function App() {
     logClientEvent("info", "ui.app", "turn_submit", {
       turn_id: turnId,
       input_mode: payload.input_mode,
-      has_media: Boolean(payload.media_id || payload.media_ids?.length || payload.has_captured_frame),
+      has_media: Boolean(hasNewUpload || payload.has_captured_frame),
+      history_len: history.length,
+      has_recent_media: recent_media_ids.length > 0,
       query_len: payload.query.length,
     });
 
@@ -116,6 +169,8 @@ export default function App() {
           policy_mode: "auto",
           media_id: payload.media_id,
           media_ids: payload.media_ids,
+          recent_media_ids,
+          history,
           has_captured_frame: payload.has_captured_frame,
           explicit_image_upload: payload.explicit_image_upload,
           stt: payload.stt,

@@ -214,12 +214,18 @@ def _build_router_state_and_questions(
     stt: STTTelemetry | None,
     kb_titles: list[str] | None,
     compact: bool = False,
+    history_hint: str = "",
+    has_recent_image: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     state_obj: dict[str, Any] = {
         "user_query": query,
         "input_mode": input_mode.value,
         "has_captured_frame": has_captured_frame,
     }
+    if history_hint:
+        state_obj["conversation_history"] = history_hint[:420]
+    if has_recent_image:
+        state_obj["has_recent_image"] = True
     if stt is not None:
         state_obj["stt_confidence_hint"] = (
             "low" if stt.avg_logprob < -0.55 else ("medium" if stt.avg_logprob < -0.35 else "high")
@@ -240,7 +246,7 @@ def _build_router_state_and_questions(
                 "type": "noul",
                 "instructions": (
                     "Missing required user-private data (weight/age, currency, city, target)? "
-                    "Deictic references with has_captured_frame=true are NOT missing info."
+                    "Deictic references with has_captured_frame=true or resolved by conversation_history are NOT missing info."
                 ),
             },
             "needs_calc": {
@@ -274,7 +280,7 @@ def _build_router_state_and_questions(
             },
             "irreducible_ambiguity": {
                 "type": "noul",
-                "instructions": "Is critical user-private info MISSING (such as child's weight/age, source currency, departure city, target server/path, laptop RAM/GPU, personal risk horizon) making it impossible to answer accurately without asking the user first? If has_captured_frame is true, deictic references ('this', 'that', 'it', 'what am I holding') refer to the attached image and are NOT missing info.",
+                "instructions": "Is critical user-private info MISSING (such as child's weight/age, source currency, departure city, target server/path, laptop RAM/GPU, personal risk horizon) making it impossible to answer accurately without asking the user first? If has_captured_frame is true, deictic references ('this', 'that', 'it', 'what am I holding') refer to the attached image and are NOT missing info. If conversation_history resolves a follow-up reference (such as 'second one', 'next', 'that', or answering a prior question), it is NOT missing info.",
             },
             "needs_calc": {
                 "type": "noul",
@@ -1430,6 +1436,8 @@ class ProviderHub:
         has_captured_frame: bool = False,
         stt: STTTelemetry | None = None,
         kb_titles: list[str] | None = None,
+        history_hint: str = "",
+        has_recent_image: bool = False,
         timeout: float = 6.0,
     ) -> tuple[ControlPlaneSignals, CallTelemetry]:
         url = f"https://api.cloudflare.com/client/v4/accounts/{self._settings.cloudflare_account_id}/ai/run/@cf/cloudflare/clef-omni"
@@ -1441,6 +1449,8 @@ class ProviderHub:
             stt=stt,
             kb_titles=kb_titles,
             compact=False,
+            history_hint=history_hint,
+            has_recent_image=has_recent_image,
         )
         with trace_span(
             "provider.clef",
@@ -1518,6 +1528,8 @@ class ProviderHub:
         has_captured_frame: bool = False,
         stt: STTTelemetry | None = None,
         kb_titles: list[str] | None = None,
+        history_hint: str = "",
+        has_recent_image: bool = False,
         timeout: float = 6.0,
     ) -> tuple[ControlPlaneSignals, CallTelemetry]:
         url = f"{self._settings.nace_base_url.rstrip('/')}/v1/systemone"
@@ -1533,6 +1545,8 @@ class ProviderHub:
             stt=stt,
             kb_titles=kb_titles,
             compact=True,
+            history_hint=history_hint,
+            has_recent_image=has_recent_image,
         )
         model = self._settings.drex_model
         with trace_span(
@@ -1607,6 +1621,8 @@ class ProviderHub:
         has_captured_frame: bool = False,
         stt: STTTelemetry | None = None,
         kb_titles: list[str] | None = None,
+        history_hint: str = "",
+        has_recent_image: bool = False,
         timeout: float = 6.0,
     ) -> tuple[ControlPlaneSignals, CallTelemetry]:
         """Dispatch Stage-1 routing between Cloudflare Clef-Omni and Nace.AI Drex only (never Sarvam Clef)."""
@@ -1627,6 +1643,8 @@ class ProviderHub:
                 has_captured_frame=has_captured_frame,
                 stt=stt,
                 kb_titles=kb_titles,
+                history_hint=history_hint,
+                has_recent_image=has_recent_image,
                 timeout=timeout,
             )
             if tel.ok and not sig.fallback_used:

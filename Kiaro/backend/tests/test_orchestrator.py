@@ -578,7 +578,7 @@ def test_p_vision_large_no_hedge_crisp_budget_and_kb_dosage_prompt_cue() -> None
         has_captured_frame=True,
     )
     assert real_env.plan == ExecutionPlan.P_VISION_LARGE
-    assert real_env.max_completion_tokens == 280
+    assert real_env.max_completion_tokens == 768
     assert real_env.reasoning_effort == "none"
     assert real_env.hedge_after_ms == 0.0
 
@@ -614,10 +614,11 @@ def test_p_vision_large_no_hedge_crisp_budget_and_kb_dosage_prompt_cue() -> None
     assert len(hub.vision_calls) == 1
     assert hub.vision_calls[0]["prefer_groq_primary"] is False
     assert hub.vision_calls[0]["has_on_token"] is True
-    assert hub.vision_calls[0]["max_tokens"] == 280
+    assert hub.vision_calls[0]["max_tokens"] == 768
     assert any(ev == "token_delta" and "1200 mg" in p.get("delta", "") for ev, p in events)
     sys_prompt = hub.vision_calls[0]["messages"][0]["content"]
-    assert "Keep the reply crisp (3-4 short bullets max, ~110 words)" in sys_prompt
+    assert "Keep quick object/label lookups crisp (3-4 short bullets max, ~110 words)" in sys_prompt
+    assert "provide a complete, well-structured answer without stopping mid-sentence." in sys_prompt
     assert "Include exact dosage, daily-max, or safety limit numbers from Verified Reference KB when relevant." in sys_prompt
 
 
@@ -728,3 +729,152 @@ def test_stage1_media_get_overlap_does_not_persist_on_non_vision_exit() -> None:
     assert t_ok.plan == ExecutionPlan.P_VISION_SMALL
     assert spy2.get_calls == ["ephem_frame_2"]
     assert spy2.persist_calls == ["ephem_frame_2"]
+
+
+def test_multiturn_image_followup_inherits_recent_media_and_history() -> None:
+    from app.contracts import ConversationMessage
+
+    class _SpyMedia:
+        def __init__(self, data: bytes) -> None:
+            self._data = data
+            self.persist_calls: list[str] = []
+
+        def get(self, media_id: str) -> bytes | None:
+            return self._data if media_id == "exam_img_1" else None
+
+        def get_meta(self, media_id: str) -> Any:
+            return None
+
+        def persist(self, media_id: str) -> Any:
+            self.persist_calls.append(media_id)
+            return None
+
+    class _CaptureRouterHub(_FakeVisionHub):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            self.router_kwargs: list[dict[str, Any]] = []
+
+        def call_clef(self, query: str, **kwargs: Any) -> tuple[ControlPlaneSignals, CallTelemetry]:
+            self.router_kwargs.append({"query": query, **kwargs})
+            return super().call_clef(query, **kwargs)
+
+    media = _SpyMedia(_make_png_bytes((240, 240, 240)))
+    hub = _CaptureRouterHub(
+        signals=ControlPlaneSignals(needs_camera=0.05, vision_route="small_vision", complexity_score=0.1),
+        vision_replies={"primary": ("Here is Q.2: Type conversion in Python...", "qwen/qwen3.8-27b", 0.0)},
+    )
+    orch = KairoOrchestrator(
+        hub=hub,
+        guard=FakePromptGuard(),
+        gates=FakeGateBundle(EmbeddingGateScores(p_simple=0.97, p_web=0.01, simple_passed=True, gates_loaded=True)),
+        media_store=media,
+    )
+    trace = orch.run(
+        InferRequest(
+            query="second one",
+            recent_media_ids=["exam_img_1"],
+            history=[
+                ConversationMessage(role="user", content="Answer the first one", has_images=True),
+                ConversationMessage(role="assistant", content="Q.1: Various data types in Python..."),
+            ],
+        )
+    )
+    assert trace.plan == ExecutionPlan.P_VISION_SMALL
+    assert trace.signals.skipped_clef is False
+    assert "Q.2" in trace.answer
+    assert media.persist_calls == []
+    assert hub.router_kwargs[0]["has_captured_frame"] is True
+    assert hub.router_kwargs[0]["has_recent_image"] is True
+    assert "Answer the first one" in hub.router_kwargs[0]["history_hint"]
+    sent_msgs = hub.vision_calls[0]["messages"]
+    assert sent_msgs[1]["role"] == "user" and "[Attached image] Answer the first one" in sent_msgs[1]["content"]
+    assert sent_msgs[2]["role"] == "assistant" and "Q.1:" in sent_msgs[2]["content"]
+    assert any(p.get("type") == "image_url" for p in sent_msgs[3]["content"])
+
+
+def test_multiturn_unrelated_query_stays_fast_without_reattaching_image() -> None:
+    from app.contracts import ConversationMessage
+
+    store = MediaStore()
+    mid = store.put(_make_png_bytes((20, 20, 20)))
+    hub = FakeProviderHub(groq_replies={"qwen/qwen3.8-27b": ("The Taj Mahal is in Agra, India.", "stop")})
+    orch = KairoOrchestrator(
+        hub=hub,
+        guard=FakePromptGuard(),
+        gates=FakeGateBundle(EmbeddingGateScores(p_simple=0.96, p_web=0.01, simple_passed=True, gates_loaded=True)),
+        media_store=store,
+    )
+    trace = orch.run(
+        InferRequest(
+            query="Where is the Taj Mahal located?",
+            recent_media_ids=[mid],
+            history=[
+                ConversationMessage(role="user", content="Answer the first one", has_images=True),
+                ConversationMessage(role="assistant", content="Q.1: Data types in Python."),
+            ],
+        )
+    )
+    assert trace.plan == ExecutionPlan.P2_FAST_SINGLE
+    assert trace.signals.skipped_clef is True
+    assert hub.clef_calls == 0
+    assert isinstance(hub.groq_calls[0]["messages"][-1]["content"], str)
+    assert len(hub.groq_calls[0]["messages"]) == 4
+
+
+def test_multiturn_short_reply_to_clarifying_question_bypasses_simple_gate() -> None:
+    from app.contracts import ConversationMessage
+
+    hub = FakeProviderHub(
+        signals=ControlPlaneSignals(needs_web=0.80, irreducible_ambiguity=0.05, complexity_score=0.2),
+        groq_replies={"qwen/qwen3.8-27b": ("500 INR is approximately 5.80 USD.", "stop")},
+    )
+    orch = KairoOrchestrator(
+        hub=hub,
+        guard=FakePromptGuard(),
+        gates=FakeGateBundle(EmbeddingGateScores(p_simple=0.95, p_web=0.01, simple_passed=True, gates_loaded=True)),
+    )
+    trace = orch.run(
+        InferRequest(
+            query="INR",
+            history=[
+                ConversationMessage(role="user", content="Convert 500 to USD."),
+                ConversationMessage(role="assistant", content="Which source currency are you converting 500 from?"),
+            ],
+        )
+    )
+    assert trace.signals.skipped_clef is False
+    assert hub.clef_calls == 1
+    assert len(hub.groq_calls[0]["messages"]) == 4
+
+
+def test_vision_truncation_continues_even_when_sla_already_exceeded() -> None:
+    from app.config import Settings
+
+    store = MediaStore()
+    mid = store.put(_make_png_bytes((50, 50, 50)))
+    hub = FakeProviderHub(
+        signals=ControlPlaneSignals(needs_camera=0.9, vision_route="small_vision", complexity_score=0.1),
+        groq_replies={
+            "qwen/qwen3.8-27b:primary": ("- `tuple`: Ordered, immutable collection (e.g.,", "length"),
+            "qwen/qwen3.8-27b:escalated": ("`(1, 2, 3)`).", "stop"),
+        },
+    )
+    orch = KairoOrchestrator(
+        hub=hub,
+        guard=FakePromptGuard(),
+        gates=FakeGateBundle(EmbeddingGateScores(gates_loaded=True)),
+        media_store=store,
+        settings=Settings(sla_ms=10.0),
+    )
+    trace = orch.run(
+        InferRequest(
+            query="Answer the first one",
+            media_id=mid,
+            has_captured_frame=True,
+            explicit_image_upload=True,
+        )
+    )
+    assert trace.plan == ExecutionPlan.P_VISION_SMALL
+    assert trace.escalated is True
+    assert trace.stop_reason == "vision_continued_truncation"
+    assert "(1, 2, 3)" in trace.answer

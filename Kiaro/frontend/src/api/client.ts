@@ -2,6 +2,7 @@ import { createRequestId, getSessionId, logClientEvent } from "../lib/logger";
 import type {
   CompareAllResponse,
   CompareResponse,
+  ConversationMessage,
   DagNodeState,
   HealthStatus,
   InputMode,
@@ -204,6 +205,8 @@ export async function streamInfer(
     policy_mode: PolicyMode;
     media_id?: string | null;
     media_ids?: string[];
+    recent_media_ids?: string[];
+    history?: ConversationMessage[];
     has_captured_frame?: boolean;
     explicit_image_upload?: boolean;
     stt?: STTTelemetry | null;
