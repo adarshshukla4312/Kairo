@@ -7,7 +7,7 @@ from typing import Any
 import httpx
 from app.config import Settings
 from app.main import create_app
-from app.providers.hub import ProviderHub, _clean_search_snippet
+from app.providers.hub import PROD_PRICE_PER_M, ProviderHub, _clean_search_snippet
 from app.routing.deterministic import is_high_risk_query
 from fastapi.testclient import TestClient
 
@@ -24,6 +24,10 @@ def _mock_settings(**overrides: Any) -> Settings:
         "cloudflare_api_token": "cf_tok",
         "decision_provider": "cf_clef",
         "llm_primary_provider": "groq",
+        "sarvam_reason_model": "deepseekv4.1-flash-1214",
+        "sarvam_vision_model": "deepseekv4.1-flash-1214",
+        "sarvam_vision_fallback_model": "deepseekv4.1-flash-1017",
+        "large_vision_model": "deepseekv4.1-flash-1214",
         "web_search_provider": "auto",
         "firecrawl_rpm_limit": 2,
     }
@@ -86,7 +90,7 @@ def test_shared_client_and_groq_429_instant_sarvam_failover() -> None:
     ]
 
 
-def test_sarvam_vision_primary_uses_deepseek_1214() -> None:
+def test_sarvam_vision_heavy_uses_1214_std_and_cost_calc() -> None:
     seen: dict[str, Any] = {}
 
     def handler(req: httpx.Request) -> httpx.Response:
@@ -96,17 +100,143 @@ def test_sarvam_vision_primary_uses_deepseek_1214() -> None:
             200,
             json={
                 "choices": [{"message": {"content": "Ibuprofen 200 mg tablet."}, "finish_reason": "stop"}],
-                "usage": {"prompt_tokens": 100, "completion_tokens": 8},
+                "usage": {"prompt_tokens": 1000, "completion_tokens": 500},
             },
         )
 
+    assert PROD_PRICE_PER_M["deepseekv4.1-flash-1214"] == (0.15, 0.59)
+    assert PROD_PRICE_PER_M["deepseekv4.1-flash-1017"] == (0.15, 0.59)
+    assert Settings.model_fields["sarvam_reason_model"].default == "deepseekv4.1-flash-1214"
+    assert Settings.model_fields["sarvam_vision_model"].default == "deepseekv4.1-flash-1214"
+    assert Settings.model_fields["sarvam_vision_fallback_model"].default == "deepseekv4.1-flash-1017"
+    assert Settings.model_fields["large_vision_model"].default == "deepseekv4.1-flash-1214"
     hub = ProviderHub(_mock_settings(), client=httpx.Client(transport=httpx.MockTransport(handler)))
     ans, tel = hub.call_vision_chat([{"role": "user", "content": [{"type": "text", "text": "Read label"}]}])
     assert ans == "Ibuprofen 200 mg tablet."
     assert tel.provider == "sarvam"
+    assert tel.model == "deepseekv4.1-flash-1214"
     assert seen["host"] == "api.sarvam.ai"
     assert seen["body"]["model"] == "deepseekv4.1-flash-1214"
     assert seen["body"]["reasoning_effort"] == "none"
+    expected_usd = round((1000 * 0.15 + 500 * 0.59) / 1_000_000.0, 7)
+    assert tel.equiv_usd == expected_usd
+
+
+def test_vision_quick_read_prefers_groq_and_fails_over_to_1214_on_429() -> None:
+    attempts: list[tuple[str, str]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        attempts.append((req.url.host, body["model"]))
+        if req.url.host == "api.groq.com":
+            return httpx.Response(429, json={"error": {"message": "tpm limit"}})
+        assert body["model"] == "deepseekv4.1-flash-1214"
+        assert body["reasoning_effort"] == "none"
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": "Orange."}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 224, "completion_tokens": 2},
+            },
+        )
+
+    hub = ProviderHub(_mock_settings(), client=httpx.Client(transport=httpx.MockTransport(handler)))
+    ans, tel = hub.call_vision_chat(
+        [{"role": "user", "content": [{"type": "text", "text": "What color?"}]}],
+        prefer_groq_primary=True,
+    )
+    assert ans == "Orange."
+    assert tel.provider == "sarvam"
+    assert tel.model == "deepseekv4.1-flash-1214"
+    assert tel.retries_429 == 1
+    assert attempts == [
+        ("api.groq.com", "qwen/qwen3.8-27b"),
+        ("api.sarvam.ai", "deepseekv4.1-flash-1214"),
+    ]
+
+
+def test_vision_failover_1214_to_1017_std_to_groq_fail_fast_429() -> None:
+    attempts: list[tuple[str, str]] = []
+
+    def handler_sarvam_fb(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        attempts.append((req.url.host, body["model"]))
+        if body["model"] == "deepseekv4.1-flash-1214":
+            return httpx.Response(503, json={"error": {"message": "overloaded"}})
+        if body["model"] == "deepseekv4.1-flash-1017":
+            assert body["reasoning_effort"] == "none"
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": {"content": "Advil 200 mg (ibuprofen)."}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 200, "completion_tokens": 20},
+                },
+            )
+        raise AssertionError(f"Unexpected call: {req.url.host} {body['model']}")
+
+    hub_fb = ProviderHub(_mock_settings(), client=httpx.Client(transport=httpx.MockTransport(handler_sarvam_fb)))
+    ans, tel = hub_fb.call_vision_chat([{"role": "user", "content": [{"type": "text", "text": "Read"}]}])
+    assert ans == "Advil 200 mg (ibuprofen)."
+    assert tel.provider == "sarvam"
+    assert tel.model == "deepseekv4.1-flash-1017"
+    assert attempts == [
+        ("api.sarvam.ai", "deepseekv4.1-flash-1214"),
+        ("api.sarvam.ai", "deepseekv4.1-flash-1017"),
+    ]
+
+    # When both Sarvam models fail, Groq is called ONCE with fail_fast_on_429=True (no retry sleep).
+    last_resort_attempts: list[tuple[str, str]] = []
+
+    def handler_groq_429(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        last_resort_attempts.append((req.url.host, body["model"]))
+        if req.url.host == "api.sarvam.ai":
+            return httpx.Response(500, json={"error": {"message": "sarvam down"}})
+        if req.url.host == "api.groq.com":
+            return httpx.Response(429, json={"error": {"message": "tpm limit"}})
+        raise AssertionError(f"Unexpected host: {req.url.host}")
+
+    hub_429 = ProviderHub(_mock_settings(), client=httpx.Client(transport=httpx.MockTransport(handler_groq_429)))
+    ans_429, tel_429 = hub_429.call_vision_chat([{"role": "user", "content": [{"type": "text", "text": "Read"}]}])
+    assert ans_429 == ""
+    assert tel_429.ok is False
+    assert tel_429.provider == "groq"
+    assert tel_429.retries_429 == 1
+    assert last_resort_attempts == [
+        ("api.sarvam.ai", "deepseekv4.1-flash-1214"),
+        ("api.sarvam.ai", "deepseekv4.1-flash-1017"),
+        ("api.groq.com", "qwen/qwen3.8-27b"),
+    ]
+
+
+def test_vision_model_override_skips_sarvam_fallback() -> None:
+    attempts: list[tuple[str, str]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        attempts.append((req.url.host, body["model"]))
+        if req.url.host == "api.sarvam.ai":
+            return httpx.Response(503, json={"error": {"message": "down"}})
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": "Fallback ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 10},
+            },
+        )
+
+    hub = ProviderHub(_mock_settings(), client=httpx.Client(transport=httpx.MockTransport(handler)))
+    ans, tel = hub.call_vision_chat(
+        [{"role": "user", "content": [{"type": "text", "text": "Read"}]}],
+        role="escalated",
+        model_override="deepseekv4.1-flash-1214",
+    )
+    assert ans == "Fallback ok"
+    assert tel.provider == "groq"
+    assert attempts == [
+        ("api.sarvam.ai", "deepseekv4.1-flash-1214"),
+        ("api.groq.com", "qwen/qwen3.8-27b"),
+    ]
 
 
 def test_drex_compact_router_parses_signals() -> None:
@@ -192,6 +322,54 @@ def test_firecrawl_rpm_limiter_and_tavily_cache_key() -> None:
     r3, t3 = hub.call_tavily("latest fastapi release", depth="fast", max_results=3, use_cache=True)
     assert len(r3) == 3 and t3.model == "tavily-fast"
     assert hosts == ["api.firecrawl.dev", "api.tavily.com", "api.tavily.com"]
+
+
+def test_sarvam_vision_streaming_emits_tokens_and_fails_over_only_before_first_token() -> None:
+    sse_body = (
+        'data: {"choices":[{"delta":{"content":"- Advil is "}}]}\n\n'
+        'data: {"choices":[{"delta":{"content":"ibuprofen."},"finish_reason":"stop"}],'
+        '"usage":{"prompt_tokens":600,"completion_tokens":10}}\n\n'
+        "data: [DONE]\n\n"
+    ).encode("utf-8")
+
+    def handler_ok(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        assert body["stream"] is True
+        assert body["stream_options"] == {"include_usage": True}
+        assert body["model"] == "deepseekv4.1-flash-1214"
+        return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=sse_body)
+
+    tokens: list[str] = []
+    hub_ok = ProviderHub(_mock_settings(), client=httpx.Client(transport=httpx.MockTransport(handler_ok)))
+    ans, tel = hub_ok.call_vision_chat(
+        [{"role": "user", "content": [{"type": "text", "text": "Read"}]}],
+        on_token=tokens.append,
+    )
+    assert tokens == ["- Advil is ", "ibuprofen."]
+    assert ans == "- Advil is ibuprofen."
+    assert tel.ok is True
+    assert tel.prompt_tokens == 600 and tel.completion_tokens == 10
+
+    # If primary returns HTTP 503 BEFORE any token is emitted, fallback model streams cleanly.
+    attempts: list[str] = []
+
+    def handler_fb(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        attempts.append(body["model"])
+        if body["model"] == "deepseekv4.1-flash-1214":
+            return httpx.Response(503, json={"error": {"message": "busy"}})
+        return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=sse_body)
+
+    fb_tokens: list[str] = []
+    hub_fb = ProviderHub(_mock_settings(), client=httpx.Client(transport=httpx.MockTransport(handler_fb)))
+    ans_fb, tel_fb = hub_fb.call_vision_chat(
+        [{"role": "user", "content": [{"type": "text", "text": "Read"}]}],
+        on_token=fb_tokens.append,
+    )
+    assert attempts == ["deepseekv4.1-flash-1214", "deepseekv4.1-flash-1017"]
+    assert fb_tokens == ["- Advil is ", "ibuprofen."]
+    assert ans_fb == "- Advil is ibuprofen."
+    assert tel_fb.model == "deepseekv4.1-flash-1017"
 
 
 def test_ws_audio_stream_rejects_when_unconfigured() -> None:

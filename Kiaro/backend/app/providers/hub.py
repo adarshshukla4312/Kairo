@@ -8,7 +8,7 @@ import math
 import re
 import threading
 import time
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 import httpx
 
@@ -38,7 +38,9 @@ PROD_PRICE_PER_M: dict[str, tuple[float, float]] = {
     "deepseek/deepseek-chat-v3-0324": (0.30, 0.88),
     # Sarvam AI /v2 (approx USD equivalents at ~₹93.5/USD)
     "sarvam-105b-conversations": (0.11, 0.27),
+    "gemma4": (0.37, 0.96),
     "deepseekv4.1-flash-1017-interactive": (0.27, 1.12),
+    "deepseekv4.1-flash-1017": (0.15, 0.59),
     "deepseekv4.1-flash-1214": (0.15, 0.59),
     "clef": (0.21, 0.0),
     # Nace.AI Drex
@@ -147,6 +149,7 @@ class EWMALatencyLedger:
             "openai/gpt-oss-20b:low": {"ms": 300.0, "queue_ms": 90.0, "tps": 800.0},
             "openai/gpt-oss-120b:low": {"ms": 260.0, "queue_ms": 80.0, "tps": 460.0},
             "sarvam-105b-conversations:none": {"ms": 415.0, "queue_ms": 0.0, "tps": 160.0},
+            "gemma4:none": {"ms": 570.0, "queue_ms": 0.0, "tps": 196.0},
             "deepseekv4.1-flash-1017-interactive:none": {"ms": 600.0, "queue_ms": 0.0, "tps": 120.0},
             "deepseekv4.1-flash-1214:none": {"ms": 815.0, "queue_ms": 0.0, "tps": 90.0},
             "deepseek/deepseek-v4.1-flash-1017:none": {"ms": 920.0, "queue_ms": 150.0, "tps": 48.0},
@@ -701,19 +704,24 @@ class ProviderHub:
         max_tokens: int = 240,
         temperature: float = 0.0,
         timeout: float = 12.0,
+        on_token: Callable[[str], None] | None = None,
     ) -> tuple[str, CallTelemetry]:
         url = f"{self._settings.sarvam_base_url.rstrip('/')}/chat/completions"
         headers = {
             "Authorization": f"Bearer {self._settings.sarvam_api_key.strip()}",
             "Content-Type": "application/json",
         }
+        is_stream = on_token is not None
         payload: dict[str, Any] = {
             "model": model,
             "messages": messages,
             "temperature": temperature,
             "max_tokens": max_tokens,
         }
-        # Only pass reasoning_effort="none" for DeepSeek v4.1 Flash models; omit for sarvam-105b-conversations.
+        if is_stream:
+            payload["stream"] = True
+            payload["stream_options"] = {"include_usage": True}
+        # Only pass reasoning_effort="none" for DeepSeek v4.1 Flash models; omit for sarvam-105b-conversations and gemma4.
         if model.startswith("deepseekv4.1-flash"):
             payload["reasoning_effort"] = "none"
 
@@ -727,6 +735,7 @@ class ProviderHub:
                 "max_tokens": max_tokens,
                 "temperature": temperature,
                 "reasoning_effort": payload.get("reasoning_effort", "none"),
+                "stream": is_stream,
             },
             inputs={
                 "provider": "sarvam",
@@ -735,36 +744,87 @@ class ProviderHub:
                 "messages": sanitized_msgs,
                 "temperature": temperature,
                 "max_tokens": max_tokens,
-                "stream": False,
+                "stream": is_stream,
             },
         ) as sp:
             t0 = time.perf_counter()
+            ttft_ms: float | None = None
             try:
-                resp = self._session().post(url, headers=headers, json=payload, timeout=timeout)
-                wall_ms = (time.perf_counter() - t0) * 1000.0
-                if resp.status_code != 200:
-                    err = f"HTTP {resp.status_code}: {resp.text[:160]}"
-                    sp.set_status("error")
-                    sp.set_attributes(http_status=resp.status_code, ok=False, error=err)
-                    sp.set_outputs(ok=False, http_status=resp.status_code, error=err)
-                    return "", CallTelemetry(
-                        provider="sarvam",
-                        model=model,
-                        role=role,
-                        wall_ms=round(wall_ms, 1),
-                        total_attempt_wall_ms=round(wall_ms, 1),
-                        ok=False,
-                        error=err,
-                        span_id=sp.span_id,
-                        temperature=temperature,
-                        max_tokens=max_tokens,
-                        reasoning_effort=str(payload.get("reasoning_effort", "none")),
-                    )
-                data = resp.json()
-                ch = data["choices"][0]
-                content = (ch["message"].get("content") or "").strip()
-                finish = ch.get("finish_reason") or "stop"
-                u = data.get("usage") or {}
+                if is_stream:
+                    chunks: list[str] = []
+                    finish = "stop"
+                    u: dict[str, Any] = {}
+                    with self._session().stream("POST", url, headers=headers, json=payload, timeout=timeout) as resp:
+                        if resp.status_code != 200:
+                            err_body = resp.read().decode("utf-8", errors="replace")[:160]
+                            wall_ms = (time.perf_counter() - t0) * 1000.0
+                            err = f"HTTP {resp.status_code}: {err_body}"
+                            sp.set_status("error")
+                            sp.set_attributes(http_status=resp.status_code, ok=False, error=err)
+                            sp.set_outputs(ok=False, http_status=resp.status_code, error=err)
+                            return "", CallTelemetry(
+                                provider="sarvam",
+                                model=model,
+                                role=role,
+                                wall_ms=round(wall_ms, 1),
+                                total_attempt_wall_ms=round(wall_ms, 1),
+                                ok=False,
+                                error=err,
+                                span_id=sp.span_id,
+                                temperature=temperature,
+                                max_tokens=max_tokens,
+                                reasoning_effort=str(payload.get("reasoning_effort", "none")),
+                            )
+                        for line in resp.iter_lines():
+                            if not line or not line.startswith("data:"):
+                                continue
+                            raw_ev = line[5:].strip()
+                            if raw_ev == "[DONE]":
+                                break
+                            try:
+                                ev = json.loads(raw_ev)
+                            except Exception:
+                                continue
+                            if ev.get("usage"):
+                                u = ev["usage"]
+                            for choice in ev.get("choices") or []:
+                                delta = (choice.get("delta") or {}).get("content") or ""
+                                if delta:
+                                    if ttft_ms is None:
+                                        ttft_ms = (time.perf_counter() - t0) * 1000.0
+                                    chunks.append(delta)
+                                    assert on_token is not None
+                                    on_token(delta)
+                                if choice.get("finish_reason"):
+                                    finish = str(choice["finish_reason"])
+                    wall_ms = (time.perf_counter() - t0) * 1000.0
+                    content = "".join(chunks).strip()
+                else:
+                    resp = self._session().post(url, headers=headers, json=payload, timeout=timeout)
+                    wall_ms = (time.perf_counter() - t0) * 1000.0
+                    if resp.status_code != 200:
+                        err = f"HTTP {resp.status_code}: {resp.text[:160]}"
+                        sp.set_status("error")
+                        sp.set_attributes(http_status=resp.status_code, ok=False, error=err)
+                        sp.set_outputs(ok=False, http_status=resp.status_code, error=err)
+                        return "", CallTelemetry(
+                            provider="sarvam",
+                            model=model,
+                            role=role,
+                            wall_ms=round(wall_ms, 1),
+                            total_attempt_wall_ms=round(wall_ms, 1),
+                            ok=False,
+                            error=err,
+                            span_id=sp.span_id,
+                            temperature=temperature,
+                            max_tokens=max_tokens,
+                            reasoning_effort=str(payload.get("reasoning_effort", "none")),
+                        )
+                    data = resp.json()
+                    ch = data["choices"][0]
+                    content = (ch["message"].get("content") or "").strip()
+                    finish = ch.get("finish_reason") or "stop"
+                    u = data.get("usage") or {}
                 pt = int(u.get("prompt_tokens") or 0)
                 ct = int(u.get("completion_tokens") or 0)
                 rt = int((u.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0)
@@ -773,6 +833,9 @@ class ProviderHub:
                 comp_usd = (ct * pout) / 1_000_000.0
                 usd = prompt_usd + comp_usd
                 self.ledger.update(f"{model}:none", wall_ms, 0.0, ct, wall_ms)
+                extra_attrs: dict[str, Any] = {}
+                if ttft_ms is not None:
+                    extra_attrs["ttft_ms"] = round(ttft_ms, 1)
                 sp.set_attributes(
                     http_status=200,
                     ok=True,
@@ -781,6 +844,7 @@ class ProviderHub:
                     completion_tokens=ct,
                     reasoning_tokens=rt,
                     equiv_usd=round(usd, 7),
+                    **extra_attrs,
                 )
                 sp.set_outputs(
                     content=_sanitize_text_for_trace(content),
@@ -793,6 +857,7 @@ class ProviderHub:
                     prompt_cost=round(prompt_usd, 7),
                     completion_cost=round(comp_usd, 7),
                     equiv_usd=round(usd, 7),
+                    **extra_attrs,
                 )
                 return content, CallTelemetry(
                     provider="sarvam",
@@ -944,20 +1009,112 @@ class ProviderHub:
         messages: list[dict[str, Any]],
         *,
         role: str = "primary",
-        max_tokens: int = 360,
+        max_tokens: int = 280,
         timeout: float = 15.0,
+        model_override: str | None = None,
+        prefer_groq_primary: bool = False,
+        fail_fast_on_429: bool = True,
+        on_token: Callable[[str], None] | None = None,
     ) -> tuple[str, CallTelemetry]:
-        """Unified multimodal vision call: Sarvam deepseekv4.1-flash-1214 primary -> Groq qwen3.8-27b fallback."""
-        if self.sarvam_configured():
-            ans, tel = self.call_sarvam_chat(
-                self._settings.sarvam_vision_model,
+        """Unified multimodal vision router:
+        - Quick read (prefer_groq_primary=True): Groq qwen3.8-27b (free, fail-fast 429) -> Sarvam 1214 -> Sarvam 1017.
+        - Heavy image (default): Sarvam 1214 (std, ₹14/₹55) -> Sarvam 1017 (std) -> Groq qwen3.8-27b last resort.
+        Supports optional SSE token streaming via `on_token`; only fails over if zero tokens were emitted.
+        """
+        primary_model = model_override or self._settings.sarvam_vision_model
+        fallback_model = self._settings.sarvam_vision_fallback_model
+        emitted_any = False
+
+        def _guarded_token(delta: str) -> None:
+            nonlocal emitted_any
+            emitted_any = True
+            assert on_token is not None
+            on_token(delta)
+
+        stream_cb = _guarded_token if on_token is not None else None
+
+        if prefer_groq_primary and model_override is None and self.groq_configured():
+            ans, tel = self.call_groq_chat(
+                "qwen/qwen3.8-27b",
+                messages,
+                role=role,
+                reasoning_effort="none",
+                max_completion_tokens=max_tokens,
+                timeout=timeout,
+                fail_fast_on_429=fail_fast_on_429,
+            )
+            if tel.ok and ans:
+                return ans, tel
+            if not self.sarvam_configured():
+                return ans, tel
+            log_event(
+                "provider.vision",
+                "groq_vision_failover_to_sarvam",
+                level=logging.WARNING,
+                role=role,
+                retries_429=tel.retries_429,
+                sarvam_model=primary_model,
+                error=tel.error[:120],
+            )
+            fb_ans, fb_tel = self.call_sarvam_chat(
+                primary_model,
                 messages,
                 role=role,
                 max_tokens=max_tokens,
                 timeout=timeout,
+                on_token=stream_cb,
             )
-            if tel.ok and ans:
+            if tel.retries_429:
+                fb_tel = fb_tel.model_copy(update={"retries_429": fb_tel.retries_429 + tel.retries_429})
+            if (fb_tel.ok and fb_ans) or emitted_any:
+                return fb_ans, fb_tel
+            if fallback_model and fallback_model != primary_model:
+                fb2_ans, fb2_tel = self.call_sarvam_chat(
+                    fallback_model,
+                    messages,
+                    role=role,
+                    max_tokens=max_tokens,
+                    timeout=timeout,
+                    on_token=stream_cb,
+                )
+                if tel.retries_429:
+                    fb2_tel = fb2_tel.model_copy(update={"retries_429": fb2_tel.retries_429 + tel.retries_429})
+                return fb2_ans, fb2_tel
+            return fb_ans, fb_tel
+
+        if self.sarvam_configured():
+            ans, tel = self.call_sarvam_chat(
+                primary_model,
+                messages,
+                role=role,
+                max_tokens=max_tokens,
+                timeout=timeout,
+                on_token=stream_cb,
+            )
+            if (tel.ok and ans) or emitted_any:
                 return ans, tel
+
+            if model_override is None and fallback_model and fallback_model != primary_model:
+                log_event(
+                    "provider.vision",
+                    "sarvam_vision_primary_failover",
+                    level=logging.WARNING,
+                    role=role,
+                    primary_model=primary_model,
+                    fallback_model=fallback_model,
+                    error=tel.error[:120],
+                )
+                ans, tel = self.call_sarvam_chat(
+                    fallback_model,
+                    messages,
+                    role=role,
+                    max_tokens=max_tokens,
+                    timeout=timeout,
+                    on_token=stream_cb,
+                )
+                if (tel.ok and ans) or emitted_any:
+                    return ans, tel
+
             if self.groq_configured():
                 log_event(
                     "provider.vision",
@@ -973,7 +1130,7 @@ class ProviderHub:
                     reasoning_effort="none",
                     max_completion_tokens=max_tokens,
                     timeout=timeout,
-                    fail_fast_on_429=False,
+                    fail_fast_on_429=fail_fast_on_429,
                 )
             return ans, tel
 
@@ -985,12 +1142,12 @@ class ProviderHub:
                 reasoning_effort="none",
                 max_completion_tokens=max_tokens,
                 timeout=timeout,
-                fail_fast_on_429=False,
+                fail_fast_on_429=fail_fast_on_429,
             )
 
         return "", CallTelemetry(
             provider="none",
-            model=self._settings.sarvam_vision_model,
+            model=primary_model,
             role=role,
             ok=False,
             error="No vision provider configured",

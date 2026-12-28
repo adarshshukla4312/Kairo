@@ -419,6 +419,7 @@ class KairoOrchestrator:
         )
 
         web_res: list[dict[str, str]] = []
+        prefetched_media: dict[str, concurrent.futures.Future[bytes | None]] = {}
         with trace_span(
             "orchestrator",
             "stage1_control_plane",
@@ -453,6 +454,15 @@ class KairoOrchestrator:
                 _emit(event_sink, "node_state", {"id": "clef", "label": "Clef-Omni", "status": "skipped", "latency_ms": 0.0})
             else:
                 _emit(event_sink, "node_state", {"id": "clef", "label": "Clef-Omni", "status": "running", "latency_ms": 0.0, "detail": "7-signal routing"})
+                # Stage-1 overlap: start read-only media.get() in parallel with router/RAG/web guards.
+                # NEVER call persist(mid) speculatively (ephemeral live frames defer R2 writes until vision plan confirms).
+                likely_vision = bool(
+                    (req.explicit_image_upload and attached_media_ids)
+                    or (vision_verdict == "CLEARLY_NEEDS_VISION")
+                )
+                if likely_vision and attached_media_ids:
+                    for mid in attached_media_ids:
+                        prefetched_media[mid] = submit_traced(self._executor, self._media.get, mid)
                 kb_titles = self._rag.list_titles() if self._rag is not None else None
                 router_fn = self._hub.call_decision_router if hasattr(self._hub, "call_decision_router") else self._hub.call_clef
                 web_fn = self._hub.call_web_search if hasattr(self._hub, "call_web_search") else self._hub.call_tavily
@@ -655,6 +665,16 @@ class KairoOrchestrator:
                 + " Use `$...$` or `$$...$$` only for algebraic equations, fractions, or exponents, never `\\(...\\)` or `\\[...\\]`."
                 + " State all final numbers clearly."
             )
+        if budget.plan in (ExecutionPlan.P_VISION_SMALL, ExecutionPlan.P_VISION_LARGE):
+            sys_base = (
+                sys_base
+                + " Keep the reply crisp (3-4 short bullets max, ~110 words) without omitting exact OCR, dosage, or safety numbers."
+            )
+            if prefetch.get("kb_hits"):
+                sys_base = (
+                    sys_base
+                    + " Include exact dosage, daily-max, or safety limit numbers from Verified Reference KB when relevant."
+                )
 
         ev = _format_evidence(prefetch, web_res, signals)
         user_msg = f"{req.query}\n\n[Verified Context]\n{ev}" if ev else req.query
@@ -696,7 +716,8 @@ class KairoOrchestrator:
             if budget.plan in (ExecutionPlan.P_VISION_SMALL, ExecutionPlan.P_VISION_LARGE):
                 _emit(event_sink, "stage_update", {"stage": "Looking...", "trace_id": trace_id})
                 for mid in attached_media_ids:
-                    raw_bytes = self._media.get(mid)
+                    media_fut = prefetched_media.get(mid)
+                    raw_bytes = media_fut.result() if media_fut is not None else self._media.get(mid)
                     if raw_bytes is None:
                         continue
                     orig_kb_override = 0
@@ -719,10 +740,10 @@ class KairoOrchestrator:
                         router_model=router_model,
                     )
                 if len(raw_imgs) == 1:
-                    compressed_list = [compress_image_for_vlm(raw_imgs[0][0], budget.image_profile)]
+                    compressed_list = [compress_image_for_vlm(raw_imgs[0][0], budget.image_profile, query_text=req.query)]
                 else:
                     f_imgs = [
-                        submit_traced(self._executor, compress_image_for_vlm, item[0], budget.image_profile)
+                        submit_traced(self._executor, compress_image_for_vlm, item[0], budget.image_profile, query_text=req.query)
                         for item in raw_imgs
                     ]
                     compressed_list = [f.result() for f in f_imgs]
@@ -736,11 +757,15 @@ class KairoOrchestrator:
                     {"role": "user", "content": content_parts},
                 ]
                 if hasattr(self._hub, "call_vision_chat"):
+                    # Quick read -> Groq qwen3.8-27b first (free, fail-fast 429 -> Sarvam 1214).
+                    # Heavy image -> Sarvam deepseekv4.1-flash-1214 directly (no double-billed hedge), streaming tokens on SSE.
                     ans, primary_tel = self._hub.call_vision_chat(
                         vision_msgs,
                         role="primary",
-                        max_tokens=max(360, budget.max_completion_tokens),
+                        max_tokens=budget.max_completion_tokens,
+                        prefer_groq_primary=(budget.plan == ExecutionPlan.P_VISION_SMALL),
                     )
+                    calls.append(primary_tel)
                 elif budget.plan == ExecutionPlan.P_VISION_LARGE:
                     ans, primary_tel = self._hub.call_openrouter_chat(
                         self._settings.large_vision_model, vision_msgs, role="primary", max_tokens=budget.max_completion_tokens
@@ -755,12 +780,13 @@ class KairoOrchestrator:
                             reasoning_effort="none",
                             max_completion_tokens=max(360, budget.max_completion_tokens),
                         )
+                    calls.append(primary_tel)
                 else:
                     ans, primary_tel = self._hub.call_groq_chat(
                         "qwen/qwen3.8-27b", vision_msgs, role="primary", reasoning_effort="none", max_completion_tokens=budget.max_completion_tokens
                     )
-                calls.append(primary_tel)
-                stop_reason = "vision_complete"
+                    calls.append(primary_tel)
+                stop_reason = "vision_complete" + ("_hedged" if hedged else "")
 
             elif budget.plan in (ExecutionPlan.P1_VOI_CLARIFY, ExecutionPlan.P2_FAST_SINGLE, ExecutionPlan.P3_WEB_FAST_SYNTH):
                 _emit(event_sink, "stage_update", {"stage": "Thinking...", "trace_id": trace_id})
@@ -1028,10 +1054,10 @@ class KairoOrchestrator:
                     if budget.plan == ExecutionPlan.P_VISION_SMALL and raw_imgs:
                         escalated = True
                         if len(raw_imgs) == 1:
-                            hq_list = [compress_image_for_vlm(raw_imgs[0][0], "large_vision_hq")]
+                            hq_list = [compress_image_for_vlm(raw_imgs[0][0], "large_vision_hq", query_text=req.query)]
                         else:
                             f_hqs = [
-                                submit_traced(self._executor, compress_image_for_vlm, item[0], "large_vision_hq")
+                                submit_traced(self._executor, compress_image_for_vlm, item[0], "large_vision_hq", query_text=req.query)
                                 for item in raw_imgs
                             ]
                             hq_list = [f.result() for f in f_hqs]
@@ -1046,11 +1072,14 @@ class KairoOrchestrator:
                             {"role": "user", "content": hq_parts},
                         ]
                         if hasattr(self._hub, "call_vision_chat"):
-                            ans_esc, tel_esc = self._hub.call_vision_chat(
-                                hq_msgs,
-                                role="escalated",
-                                max_tokens=max(budget.max_completion_tokens, 360),
-                            )
+                            sarvam_ok = bool(hasattr(self._hub, "sarvam_configured") and self._hub.sarvam_configured())
+                            esc_kwargs: dict[str, Any] = {
+                                "role": "escalated",
+                                "max_tokens": max(budget.max_completion_tokens, 280),
+                            }
+                            if sarvam_ok and self._settings.sarvam_vision_model:
+                                esc_kwargs["model_override"] = self._settings.sarvam_vision_model
+                            ans_esc, tel_esc = self._hub.call_vision_chat(hq_msgs, **esc_kwargs)
                         else:
                             ans_esc, tel_esc = self._hub.call_openrouter_chat(
                                 self._settings.large_vision_model,

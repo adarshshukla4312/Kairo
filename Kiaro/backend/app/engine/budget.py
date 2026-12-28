@@ -105,10 +105,10 @@ def _solve_budget_inner(
             return BudgetEnvelope(
                 plan=ExecutionPlan.P_VISION_LARGE,
                 band="B4_CRITICAL" if signals.high_risk >= 0.55 else "B3_BALANCED",
-                max_completion_tokens=560,
-                reasoning_effort="low",
+                max_completion_tokens=280,
+                reasoning_effort="none",
                 sla_ms=sla_ms,
-                hedge_after_ms=1200.0,
+                hedge_after_ms=0.0,
                 image_profile=profile,
                 verify_enabled=(signals.high_risk >= 0.55),
                 reason="large_vision_hq_selected",
@@ -116,10 +116,10 @@ def _solve_budget_inner(
         return BudgetEnvelope(
             plan=ExecutionPlan.P_VISION_SMALL,
             band="B2_FAST",
-            max_completion_tokens=360,
+            max_completion_tokens=220,
             reasoning_effort="none",
             sla_ms=sla_ms,
-            hedge_after_ms=680.0,
+            hedge_after_ms=0.0,
             image_profile=profile,
             reason="small_vision_fast_selected",
         )

@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import io
 import json
+import threading
+import time
 from typing import Any
 
 from app.baselines.runners import BaselineRunner
@@ -16,6 +18,7 @@ from app.contracts import (
     PolicyMode,
     SecurityVerdict,
 )
+from app.engine.budget import solve_budget
 from app.engine.confidence import calibrated_confidence
 from app.engine.orchestrator import KairoOrchestrator
 from app.media.store import MediaStore
@@ -462,3 +465,266 @@ def test_explicit_image_upload_always_routes_to_vision_even_on_ambiguous_prompt(
     assert isinstance(user_content, list)
     image_parts = [p for p in user_content if p.get("type") == "image_url"]
     assert len(image_parts) == 2
+
+
+class _FakeVisionHub(FakeProviderHub):
+    def __init__(
+        self,
+        *,
+        signals: ControlPlaneSignals | None = None,
+        vision_replies: dict[str, tuple[str, str, float]] | None = None,
+        sarvam_ok: bool = True,
+        on_clef: Any = None,
+    ) -> None:
+        super().__init__(signals=signals)
+        self.vision_replies = vision_replies or {}
+        self.vision_calls: list[dict[str, Any]] = []
+        self._sarvam_ok = sarvam_ok
+        self._on_clef = on_clef
+
+    def sarvam_configured(self) -> bool:
+        return self._sarvam_ok
+
+    def call_clef(self, query: str, **kwargs: Any) -> tuple[ControlPlaneSignals, CallTelemetry]:
+        if self._on_clef is not None:
+            self._on_clef()
+        return super().call_clef(query, **kwargs)
+
+    def call_vision_chat(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        role: str = "primary",
+        max_tokens: int = 280,
+        timeout: float = 15.0,
+        model_override: str | None = None,
+        prefer_groq_primary: bool = False,
+        fail_fast_on_429: bool = True,
+        on_token: Any = None,
+    ) -> tuple[str, CallTelemetry]:
+        self.vision_calls.append(
+            {
+                "role": role,
+                "max_tokens": max_tokens,
+                "model_override": model_override,
+                "prefer_groq_primary": prefer_groq_primary,
+                "has_on_token": on_token is not None,
+                "messages": messages,
+            }
+        )
+        ans, model, delay_s = self.vision_replies.get(
+            role, ("Vision ok.", model_override or ("qwen/qwen3.8-27b" if prefer_groq_primary else "deepseekv4.1-flash-1214"), 0.0)
+        )
+        if delay_s > 0:
+            time.sleep(delay_s)
+        if on_token is not None and ans:
+            on_token(ans)
+        return ans, CallTelemetry(
+            provider="groq" if prefer_groq_primary and not model_override else "sarvam",
+            model=model,
+            role=role,
+            wall_ms=round(max(delay_s * 1000.0, 20.0), 1),
+            prompt_tokens=293,
+            completion_tokens=40,
+            equiv_usd=0.00015,
+            ok=True,
+            finish_reason="stop",
+        )
+
+
+class _FakeRagChunk:
+    def __init__(self, title: str, text: str) -> None:
+        self._data = {"title": title, "text": text, "score": 0.9}
+
+    def to_dict(self) -> dict[str, Any]:
+        return dict(self._data)
+
+
+class _FakeRagStore:
+    def list_titles(self) -> list[str]:
+        return ["Ibuprofen Safety Sheet"]
+
+    def doc_count(self) -> int:
+        return 1
+
+    def retrieve(self, query: str, **kwargs: Any) -> list[_FakeRagChunk]:
+        return [_FakeRagChunk("Ibuprofen Safety Sheet", "OTC max 1200 mg per 24 hours; single dose 200-400 mg.")]
+
+
+def _make_png_bytes(color: tuple[int, int, int] = (30, 60, 120)) -> bytes:
+    img = Image.new("RGB", (640, 480), color=color)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_p_vision_large_no_hedge_crisp_budget_and_kb_dosage_prompt_cue() -> None:
+    sig = ControlPlaneSignals(
+        needs_camera=0.95,
+        needs_kb=0.90,
+        high_risk=0.70,
+        vision_route="large_vision",
+        complexity_score=0.70,
+    )
+    real_env = solve_budget(
+        query="Check Advil max dose",
+        signals=sig,
+        policy_mode=PolicyMode.AUTO,
+        sla_rem_ms=1800.0,
+        has_web_results=False,
+        has_calc=False,
+        is_voi_clarify=False,
+        wants_vision=True,
+        has_captured_frame=True,
+    )
+    assert real_env.plan == ExecutionPlan.P_VISION_LARGE
+    assert real_env.max_completion_tokens == 280
+    assert real_env.reasoning_effort == "none"
+    assert real_env.hedge_after_ms == 0.0
+
+    store = MediaStore()
+    mid = store.put(_make_png_bytes())
+    hub = _FakeVisionHub(
+        signals=sig,
+        vision_replies={
+            "primary": ("Do not exceed 1200 mg OTC daily.", "deepseekv4.1-flash-1214", 0.0),
+        },
+    )
+    orch = KairoOrchestrator(
+        hub=hub,
+        guard=FakePromptGuard(),
+        gates=FakeGateBundle(EmbeddingGateScores(gates_loaded=True)),
+        media_store=store,
+        rag_store=_FakeRagStore(),
+    )
+    events: list[tuple[str, dict[str, Any]]] = []
+    trace = orch.run(
+        InferRequest(
+            query="Can I take this Advil with ibuprofen?",
+            input_mode=InputMode.VOICE_VIDEO,
+            media_id=mid,
+            has_captured_frame=True,
+            explicit_image_upload=True,
+        ),
+        event_sink=lambda ev, payload: events.append((ev, payload)),
+    )
+    assert trace.plan == ExecutionPlan.P_VISION_LARGE
+    assert trace.hedged is False
+    assert trace.stop_reason == "vision_complete"
+    assert len(hub.vision_calls) == 1
+    assert hub.vision_calls[0]["prefer_groq_primary"] is False
+    assert hub.vision_calls[0]["has_on_token"] is True
+    assert hub.vision_calls[0]["max_tokens"] == 280
+    assert any(ev == "token_delta" and "1200 mg" in p.get("delta", "") for ev, p in events)
+    sys_prompt = hub.vision_calls[0]["messages"][0]["content"]
+    assert "Keep the reply crisp (3-4 short bullets max, ~110 words)" in sys_prompt
+    assert "Include exact dosage, daily-max, or safety limit numbers from Verified Reference KB when relevant." in sys_prompt
+
+
+def test_p_vision_small_prefers_groq_and_escalates_to_1214() -> None:
+    store = MediaStore()
+    mid = store.put(_make_png_bytes((15, 30, 200)))
+    hub = _FakeVisionHub(
+        signals=ControlPlaneSignals(needs_camera=0.92, vision_route="small_vision", complexity_score=0.3),
+        vision_replies={
+            "primary": ("I can't see any label clearly.", "qwen/qwen3.8-27b", 0.0),
+            "escalated": ("It is a blue bottle of ibuprofen 200 mg.", "deepseekv4.1-flash-1214", 0.0),
+        },
+    )
+    orch = KairoOrchestrator(
+        hub=hub,
+        guard=FakePromptGuard(),
+        gates=FakeGateBundle(EmbeddingGateScores(gates_loaded=True)),
+        media_store=store,
+    )
+    trace = orch.run(
+        InferRequest(
+            query="What is on this bottle?",
+            input_mode=InputMode.VOICE_VIDEO,
+            media_id=mid,
+            has_captured_frame=True,
+        )
+    )
+    assert trace.plan == ExecutionPlan.P_VISION_SMALL
+    assert trace.escalated is True
+    assert trace.stop_reason.startswith("confidence_escalated_vision_hq")
+    prim_call = [c for c in hub.vision_calls if c["role"] == "primary"][0]
+    assert prim_call["prefer_groq_primary"] is True
+    esc_call = [c for c in hub.vision_calls if c["role"] == "escalated"][0]
+    assert esc_call["model_override"] == "deepseekv4.1-flash-1214"
+    assert "ibuprofen" in trace.answer.lower()
+
+
+def test_stage1_media_get_overlap_does_not_persist_on_non_vision_exit() -> None:
+    class _SpyMediaStore:
+        def __init__(self, data: bytes) -> None:
+            self._data = data
+            self.get_calls: list[str] = []
+            self.persist_calls: list[str] = []
+            self.get_event = threading.Event()
+
+        def get(self, media_id: str) -> bytes | None:
+            self.get_calls.append(media_id)
+            self.get_event.set()
+            return self._data
+
+        def persist(self, media_id: str) -> Any:
+            self.persist_calls.append(media_id)
+            return None
+
+    spy = _SpyMediaStore(_make_png_bytes())
+    saw_get_during_router = False
+
+    def on_clef() -> None:
+        nonlocal saw_get_during_router
+        saw_get_during_router = spy.get_event.wait(timeout=0.5)
+
+    # is_incoherent >= 0.85 exits before Stage 3 -> must NOT call persist()!
+    hub_stop = _FakeVisionHub(
+        signals=ControlPlaneSignals(is_incoherent=0.95, needs_camera=0.9),
+        on_clef=on_clef,
+    )
+    orch_stop = KairoOrchestrator(
+        hub=hub_stop,
+        guard=FakePromptGuard(),
+        gates=FakeGateBundle(EmbeddingGateScores(gates_loaded=True)),
+        media_store=spy,
+    )
+    t_stop = orch_stop.run(
+        InferRequest(
+            query="uh blarg",
+            input_mode=InputMode.VOICE_VIDEO,
+            media_id="ephem_frame_1",
+            has_captured_frame=True,
+            explicit_image_upload=True,
+        )
+    )
+    assert t_stop.plan == ExecutionPlan.P_STOP_INCOHERENT
+    assert saw_get_during_router is True
+    assert spy.get_calls == ["ephem_frame_1"]
+    assert spy.persist_calls == []
+
+    # Normal vision run reuses prefetched bytes (get called once total) and persists once in Stage 3.
+    spy2 = _SpyMediaStore(_make_png_bytes())
+    hub_ok = _FakeVisionHub(
+        signals=ControlPlaneSignals(needs_camera=0.9, vision_route="small_vision", complexity_score=0.2),
+        vision_replies={"primary": ("Blue rectangle.", "gemma4", 0.0)},
+    )
+    orch_ok = KairoOrchestrator(
+        hub=hub_ok,
+        guard=FakePromptGuard(),
+        gates=FakeGateBundle(EmbeddingGateScores(gates_loaded=True)),
+        media_store=spy2,
+    )
+    t_ok = orch_ok.run(
+        InferRequest(
+            query="What is this?",
+            input_mode=InputMode.VOICE_VIDEO,
+            media_id="ephem_frame_2",
+            has_captured_frame=True,
+            explicit_image_upload=True,
+        )
+    )
+    assert t_ok.plan == ExecutionPlan.P_VISION_SMALL
+    assert spy2.get_calls == ["ephem_frame_2"]
+    assert spy2.persist_calls == ["ephem_frame_2"]
