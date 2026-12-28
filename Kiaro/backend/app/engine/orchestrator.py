@@ -759,12 +759,16 @@ class KairoOrchestrator:
                 if hasattr(self._hub, "call_vision_chat"):
                     # Quick read -> Groq qwen3.8-27b first (free, fail-fast 429 -> Sarvam 1214).
                     # Heavy image -> Sarvam deepseekv4.1-flash-1214 directly (no double-billed hedge), streaming tokens on SSE.
-                    ans, primary_tel = self._hub.call_vision_chat(
-                        vision_msgs,
-                        role="primary",
-                        max_tokens=budget.max_completion_tokens,
-                        prefer_groq_primary=(budget.plan == ExecutionPlan.P_VISION_SMALL),
-                    )
+                    vis_kwargs: dict[str, Any] = {
+                        "role": "primary",
+                        "max_tokens": budget.max_completion_tokens,
+                        "prefer_groq_primary": (budget.plan == ExecutionPlan.P_VISION_SMALL),
+                    }
+                    if event_sink is not None and budget.plan == ExecutionPlan.P_VISION_LARGE:
+                        vis_kwargs["on_token"] = lambda tok: _emit(
+                            event_sink, "token_delta", {"trace_id": trace_id, "delta": tok}
+                        )
+                    ans, primary_tel = self._hub.call_vision_chat(vision_msgs, **vis_kwargs)
                     calls.append(primary_tel)
                 elif budget.plan == ExecutionPlan.P_VISION_LARGE:
                     ans, primary_tel = self._hub.call_openrouter_chat(

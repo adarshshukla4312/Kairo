@@ -17,6 +17,7 @@ export interface StreamCallbacks {
   onStage?: (stage: string) => void;
   onNode?: (node: DagNodeState) => void;
   onRouting?: (info: { plan: string; band: string; skipped_clef: boolean }) => void;
+  onToken?: (delta: string) => void;
   onSecurityTerminated?: (info: { trace_id: string; source: string; malicious_prob: number; message: string }) => void;
   onFinal?: (trace: TelemetryTrace) => void;
 }
@@ -248,7 +249,11 @@ export async function streamInfer(
         const parsed = JSON.parse(dataStr);
         if (eventName === "stage_update") callbacks.onStage?.(parsed.stage);
         else if (eventName === "node_state") callbacks.onNode?.(parsed);
-        else if (eventName === "routing_decision") {
+        else if (eventName === "token_delta") {
+          if (typeof parsed.delta === "string" && parsed.delta) {
+            callbacks.onToken?.(parsed.delta);
+          }
+        } else if (eventName === "routing_decision") {
           logClientEvent("info", "sse", "routing_decision", parsed, { request_id: reqId });
           callbacks.onRouting?.(parsed);
         } else if (eventName === "security_terminated") {

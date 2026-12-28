@@ -122,6 +122,15 @@ export default function App() {
         },
         {
           onStage: (stage) => setStageText(stage),
+          onToken: (delta) => {
+            setTurns((prev) =>
+              prev.map((t) =>
+                t.id === turnId
+                  ? { ...t, streamText: (t.streamText || "") + delta, streamed: true }
+                  : t
+              )
+            );
+          },
           onFinal: (tr) => {
             logClientEvent(
               "info",

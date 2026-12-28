@@ -6,6 +6,7 @@ import { getPlanLabel } from "../../lib/dagMapper";
 import { humanizeSttEngine } from "../../lib/modelLabels";
 import type { QueryImageThumb } from "../kairo/KairoChatDock";
 import { AiStreamingText } from "../ui/AiStreamingText";
+import { MarkdownMessage } from "../ui/MarkdownMessage";
 import { SourcesDisclosure } from "../ui/sources-disclosure";
 import { ExecutionDagButton } from "./ExecutionDagButton";
 import { SecurityTerminationBanner } from "./SecurityTerminationBanner";
@@ -18,6 +19,8 @@ export interface ChatTurn {
   stt?: STTTelemetry | null;
   trace?: TelemetryTrace;
   pending?: boolean;
+  streamText?: string;
+  streamed?: boolean;
   error?: string;
 }
 
@@ -194,7 +197,7 @@ export function ConversationStream({
                   ) : (
                     <>
                       <div className="min-w-0 max-w-[min(65ch,100%)] break-words [overflow-wrap:anywhere] text-[15px] leading-[1.7] text-[#eceef2]">
-                        <AiStreamingText text={tr.answer} animate={isLatest} speed={16} />
+                        <AiStreamingText text={tr.answer} animate={isLatest && !turn.streamed} speed={16} />
                       </div>
 
                       <SourcesDisclosure citations={tr.citations} />
@@ -210,6 +213,19 @@ export function ConversationStream({
                         : `${(tr.wall_ms / 1000).toFixed(2)}s · ${getPlanLabel(tr.plan)}`}
                     </span>
                   </div>
+                </div>
+              </div>
+            ) : turn.streamText ? (
+              <div className="flex items-start gap-3.5">
+                <img
+                  src="/brand/kairo-symbol-fluid.svg"
+                  alt=""
+                  aria-hidden="true"
+                  className="mt-1 h-[18px] w-[18px] shrink-0"
+                />
+                <div className="min-w-0 max-w-[min(65ch,100%)] flex-1 break-words [overflow-wrap:anywhere] text-[15px] leading-[1.7] text-[#eceef2]">
+                  <MarkdownMessage content={turn.streamText} />
+                  <span className="ml-0.5 inline-block h-[14px] w-[6px] animate-pulse rounded-[1px] bg-[#638cff]/80 align-middle" />
                 </div>
               </div>
             ) : (
