@@ -24,6 +24,7 @@ from app.rag.store import LocalRAGStore
 from app.routing.embedding_gates import LocalGateBundle, OnnxCosineGate
 from app.security.prompt_guard import CompositePromptGuard, LocalOnnxPromptGuard22M
 from app.telemetry.d1_store import create_trace_store
+from app.telemetry.langsmith import LangSmithBridge, LangSmithMirrorStore
 from app.telemetry.logging import configure_logging, log_event
 from app.telemetry.tracing import bind_request_context, new_event_id, new_request_id, trace_span
 
@@ -68,12 +69,21 @@ def create_app(
     rag_store: LocalRAGStore | None = None,
     hub: Any = None,
     gates: Any = None,
+    langsmith_bridge: LangSmithBridge | None = None,
     static_dir: Path | None = None,
 ) -> FastAPI:
     cfg = settings or get_settings()
     configure_logging(cfg)
+    ls_bridge = langsmith_bridge if langsmith_bridge is not None else LangSmithBridge(cfg)
     media = media_store if media_store is not None else create_media_store(cfg)
-    store = trace_store if trace_store is not None else create_trace_store(cfg)
+    if trace_store is not None:
+        store = (
+            LangSmithMirrorStore(trace_store, ls_bridge)
+            if ls_bridge.enabled and not isinstance(trace_store, LangSmithMirrorStore)
+            else trace_store
+        )
+    else:
+        store = create_trace_store(cfg, langsmith_bridge=ls_bridge)
     provider_hub = hub or ProviderHub(cfg)
 
     if gates is None:
@@ -144,6 +154,7 @@ def create_app(
             "trace_db_counts": db_counts,
             "telemetry_backend": store.backend_info() if hasattr(store, "backend_info") else {"mode": "sqlite"},
             "media_backend": media.backend_info() if hasattr(media, "backend_info") else {"mode": "memory"},
+            "langsmith": ls_bridge.backend_info(),
             "warmup_ms": warmup_ms,
         }
         log_event("lifecycle", "app.startup", duration_ms=warmup_ms, **startup_attrs)
@@ -166,10 +177,15 @@ def create_app(
         try:
             yield
         finally:
+            if hasattr(orch, "close"):
+                orch.close()
+            if hasattr(provider_hub, "close"):
+                provider_hub.close()
             if hasattr(media, "flush"):
                 media.flush(timeout_s=5.0)
             if hasattr(store, "flush"):
                 store.flush(timeout_s=5.0)
+            ls_bridge.flush(timeout_s=5.0)
             log_event("lifecycle", "app.shutdown", env=cfg.resolved_env, run_tag=cfg.kairo_run_tag.strip())
 
     app = FastAPI(title="KAIRO Adaptive AI Orchestrator", version="4.0.0", lifespan=lifespan)
@@ -256,6 +272,7 @@ def create_app(
             hub=provider_hub,
             gates=gate_bundle,
             settings=cfg,
+            langsmith_bridge=ls_bridge,
         )
     )
 

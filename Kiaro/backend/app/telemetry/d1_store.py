@@ -1068,8 +1068,11 @@ def create_trace_store(
     settings: Settings,
     *,
     sync_write: bool | None = None,
-) -> TraceStore | HybridTraceStore:
+    langsmith_bridge: Any = None,
+) -> Any:
     """Create the configured telemetry store: Hybrid D1+SQLite when configured, else local SQLite."""
+    from app.telemetry.langsmith import LangSmithMirrorStore
+
     local = TraceStore(settings.trace_db_path, max_rows=settings.kairo_trace_max_rows)
     requested = settings.kairo_telemetry_backend.strip().lower()
     if settings.resolved_telemetry_backend == "d1" and settings.d1_configured:
@@ -1098,7 +1101,7 @@ def create_trace_store(
             spillover_threshold_mb=settings.kairo_d1_spillover_mb,
         )
         use_sync = settings.kairo_d1_sync_write if sync_write is None else bool(sync_write)
-        store = HybridTraceStore(
+        store: Any = HybridTraceStore(
             local=local,
             remote=remote,
             database_id=settings.cloudflare_d1_database_id,
@@ -1111,6 +1114,8 @@ def create_trace_store(
             sync_write=use_sync,
             database_id=store.backend_info()["database_id"],
         )
+        if langsmith_bridge is not None and langsmith_bridge.enabled:
+            return LangSmithMirrorStore(store, langsmith_bridge)
         return store
 
     if requested == "d1" and not settings.d1_configured:
@@ -1122,4 +1127,6 @@ def create_trace_store(
         )
     else:
         log_event("telemetry", "store_initialized", mode="sqlite", db_path=str(settings.trace_db_path))
+    if langsmith_bridge is not None and langsmith_bridge.enabled:
+        return LangSmithMirrorStore(local, langsmith_bridge)
     return local

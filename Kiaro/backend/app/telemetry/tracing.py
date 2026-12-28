@@ -26,6 +26,11 @@ from app.telemetry.logging import (
 T = TypeVar("T")
 
 
+def utc_now_iso_us() -> str:
+    """UTC ISO-8601 timestamp with full microsecond precision (LangSmith-compatible)."""
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
 def new_request_id() -> str:
     return f"req_{uuid.uuid4().hex[:12]}"
 
@@ -55,6 +60,7 @@ class RunSpanRecorder:
         self.session_id = session_id
         self.environment = environment
         self.run_tag = run_tag
+        self.started_at = utc_now_iso_us()
         self.t0_perf = time.perf_counter()
         self._lock = threading.Lock()
         self._spans: list[TraceSpan] = []
@@ -68,7 +74,7 @@ class RunSpanRecorder:
             return sorted(self._spans, key=lambda s: (s.start_offset_ms, s.span_id))
 
     def elapsed_ms(self) -> float:
-        return round((time.perf_counter() - self.t0_perf) * 1000.0, 2)
+        return round((time.perf_counter() - self.t0_perf) * 1000.0, 3)
 
 
 ctx_span_recorder: contextvars.ContextVar[RunSpanRecorder | None] = contextvars.ContextVar(
@@ -87,6 +93,8 @@ class ActiveSpan:
         component: str,
         operation: str,
         attributes: dict[str, Any] | None = None,
+        inputs: dict[str, Any] | None = None,
+        outputs: dict[str, Any] | None = None,
     ) -> None:
         self.span_id = span_id
         self.parent_span_id = parent_span_id
@@ -94,6 +102,9 @@ class ActiveSpan:
         self.operation = operation
         self.status: SpanStatus = "ok"
         self.attributes: dict[str, Any] = dict(attributes or {})
+        self.inputs: dict[str, Any] = dict(inputs or {})
+        self.outputs: dict[str, Any] = dict(outputs or {})
+        self.events: list[dict[str, Any]] = []
         self.error: str | None = None
 
     def set_attribute(self, key: str, value: Any) -> None:
@@ -101,6 +112,24 @@ class ActiveSpan:
 
     def set_attributes(self, **kwargs: Any) -> None:
         self.attributes.update(kwargs)
+
+    def set_input(self, key: str, value: Any) -> None:
+        self.inputs[key] = value
+
+    def set_inputs(self, **kwargs: Any) -> None:
+        self.inputs.update(kwargs)
+
+    def set_output(self, key: str, value: Any) -> None:
+        self.outputs[key] = value
+
+    def set_outputs(self, **kwargs: Any) -> None:
+        self.outputs.update(kwargs)
+
+    def add_event(self, name: str, **kwargs: Any) -> None:
+        ev: dict[str, Any] = {"name": str(name), "time": utc_now_iso_us()}
+        if kwargs:
+            ev["kwargs"] = redact_dict(kwargs)
+        self.events.append(ev)
 
     def set_status(self, status: SpanStatus) -> None:
         self.status = status
@@ -147,10 +176,12 @@ def trace_span(
     operation: str,
     *,
     attributes: dict[str, Any] | None = None,
+    inputs: dict[str, Any] | None = None,
+    outputs: dict[str, Any] | None = None,
     level: int = logging.INFO,
     emit_log: bool = True,
 ) -> Iterator[ActiveSpan]:
-    """Measure a component operation, record a TraceSpan if a recorder is active, and log completion."""
+    """Measure a component operation, record a microsecond TraceSpan if active, and log completion."""
     recorder = ctx_span_recorder.get()
     parent_span_id = ctx_span_id.get() or None
     span_id = new_span_id()
@@ -160,10 +191,12 @@ def trace_span(
         component=component,
         operation=operation,
         attributes=attributes,
+        inputs=inputs,
+        outputs=outputs,
     )
-    started_at = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    started_at = utc_now_iso_us()
     t0 = time.perf_counter()
-    start_offset_ms = round((t0 - recorder.t0_perf) * 1000.0, 2) if recorder is not None else 0.0
+    start_offset_ms = round((t0 - recorder.t0_perf) * 1000.0, 3) if recorder is not None else 0.0
     tok = ctx_span_id.set(span_id)
     raised = False
     try:
@@ -172,10 +205,15 @@ def trace_span(
         raised = True
         span.status = "error"
         span.error = f"{type(exc).__name__}: {exc}"
+        span.add_event("error", error=span.error[:240])
         raise
     finally:
-        duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        ended_at = utc_now_iso_us()
+        duration_ms = round((time.perf_counter() - t0) * 1000.0, 3)
         safe_attrs = redact_dict(span.attributes)
+        safe_inputs = redact_dict(span.inputs)
+        safe_outputs = redact_dict(span.outputs)
+        safe_events = [redact_dict(e) for e in span.events]
         if recorder is not None:
             recorder.record(
                 TraceSpan(
@@ -186,10 +224,14 @@ def trace_span(
                     component=component,
                     operation=operation,
                     started_at=started_at,
+                    ended_at=ended_at,
                     start_offset_ms=start_offset_ms,
                     duration_ms=duration_ms,
                     status=span.status,
                     attributes=safe_attrs,
+                    inputs=safe_inputs,
+                    outputs=safe_outputs,
+                    events=safe_events,
                     error=span.error,
                 )
             )
