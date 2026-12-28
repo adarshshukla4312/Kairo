@@ -508,14 +508,34 @@ class KairoOrchestrator:
                 acute_hazard = any(w in q_low for w in _ACUTE_HAZARD_TERMS)
                 is_voi_clarify = signals.irreducible_ambiguity >= 0.58 and not acute_hazard
 
+                kb_guard_future = None
                 if not is_voi_clarify:
-                    # Hybrid Local RAG Retrieval (BM25 + ONNX dense RRF), independent of static router guesses
+                    # Router-gated topical RAG retrieval; skip entirely when router says KB is unnecessary
+                    # and all corpus titles were already visible to the decision router (<= 14 docs).
+                    # For larger corpora, still allow strict multi-term/title-anchor BM25 (~1 ms) to find custom docs.
                     if self._rag is not None:
-                        chunks = self._rag.retrieve(req.query, top_k=3)
-                        prefetch["kb_hits"] = [ch.to_dict() for ch in chunks]
+                        doc_n = self._rag.doc_count() if hasattr(self._rag, "doc_count") else len(kb_titles or [])
+                        should_retrieve = (signals.needs_kb >= 0.20) or (signals.high_risk >= 0.30) or (doc_n > 14)
+                        if should_retrieve:
+                            chunks = self._rag.retrieve(
+                                req.query,
+                                top_k=3,
+                                router_needs_kb=signals.needs_kb,
+                                router_high_risk=signals.high_risk,
+                            )
+                            prefetch["kb_hits"] = [ch.to_dict() for ch in chunks]
                     elif signals.needs_kb >= 0.40 or signals.high_risk >= 0.50:
-                        embed_fn = getattr(self._gates, "embed_text", None)
-                        prefetch["kb_hits"] = search_local_kb(req.query, top_k=2, embed_fn=embed_fn)
+                        prefetch["kb_hits"] = search_local_kb(req.query, top_k=2, embed_fn=None)
+
+                    # Overlap Point B KB Prompt Guard scan with in-flight speculative web search!
+                    if prefetch.get("kb_hits"):
+                        kb_snippets = [f"{h.get('title', '')} {h.get('text', '')}" for h in prefetch["kb_hits"]]
+                        kb_guard_future = submit_traced(
+                            self._executor,
+                            self._guard.inspect_external_snippets,
+                            kb_snippets,
+                            "indirect_kb_retrieval",
+                        )
 
                     if spec_web_future is not None and (signals.needs_web >= 0.35 or gates.web_triggered or prefetch["recency_signal"]):
                         web_res, t_web = spec_web_future.result()
@@ -562,10 +582,9 @@ class KairoOrchestrator:
                 if signals.fallback_used:
                     s1_sp.set_status("fallback")
 
-                # Point B: Pre-Synthesis Prompt Guard on retrieved RAG KB chunks
-                if prefetch.get("kb_hits"):
-                    kb_snippets = [f"{h.get('title', '')} {h.get('text', '')}" for h in prefetch["kb_hits"]]
-                    kb_sec = self._guard.inspect_external_snippets(kb_snippets, source="indirect_kb_retrieval")
+                # Point B: Pre-Synthesis Prompt Guard on retrieved RAG KB chunks (overlapped with web search above)
+                if kb_guard_future is not None:
+                    kb_sec = kb_guard_future.result()
                     if kb_sec.terminate_immediately:
                         s1_sp.set_status("blocked")
                         dag.append(DagNodeState(id="exec", label="KB Pre-Synth Guard", status="blocked", latency_ms=kb_sec.latency_ms, detail="indirect_kb_retrieval"))

@@ -18,6 +18,23 @@ from app.telemetry.tracing import trace_span
 from app.tools.local_tools import LOCAL_KB
 
 _TOKEN_RE = re.compile(r"[a-z0-9]{2,}", re.IGNORECASE)
+_NOISE_FLOOR_TOKEN_RE = re.compile(
+    r"^\d+$|^(?:kg|lb|lbs|mg|ml|gm|cm|mm|km|oz|ft|in|tsp|tbsp|cup|usd|eur|inr|gbp)$"
+)
+_GENERIC_SINGLE_TERMS = frozenset(
+    {
+        "many", "much", "exact", "daily", "minutes", "minute", "seconds", "second", "hours", "hour",
+        "days", "day", "live", "time", "fast", "slow", "high", "low", "best", "good", "safe", "safety",
+        "risk", "check", "latest", "current", "today", "night", "tonight", "adult", "adults", "child",
+        "node", "nodes", "server", "cluster", "system", "prompt", "enabled", "disabled", "limit",
+        "policy", "guide", "overview", "log", "logs", "audit", "incident", "report", "note", "memo",
+        "drug", "dose", "dosing", "dosage", "take", "taking", "give", "used", "using", "based",
+        "temperature", "circuit", "memory", "worker", "queue", "error", "code", "status", "window",
+        "version", "release", "fix", "issue", "problem", "local", "production", "default", "common",
+        "total", "value", "number", "price", "cost", "rate", "model", "models", "llms", "llm",
+        "review", "reviews", "schedule", "storage", "backup", "update", "updates", "change", "changes",
+    }
+)
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 _STOPWORDS = {
     "is", "in", "on", "at", "to", "of", "or", "by", "as", "an", "be", "do", "if", "it",
@@ -31,6 +48,11 @@ _STOPWORDS = {
 
 def tokenize(text: str) -> list[str]:
     return [t for t in _TOKEN_RE.findall(text.lower()) if t not in _STOPWORDS]
+
+
+def _is_non_topical_token(token: str) -> bool:
+    """Exclude bare numbers (years/counts/operand digits) and bare unit/currency tokens from the relevance floor."""
+    return bool(_NOISE_FLOOR_TOKEN_RE.match(token))
 
 
 def chunk_text(text: str, *, max_chars: int = 420, overlap_chars: int = 80) -> list[str]:
@@ -111,9 +133,12 @@ class LocalRAGStore:
         self._lock = threading.Lock()
         self._chunks: list[dict[str, Any]] = []
         self._chunk_tokens: list[Counter[str]] = []
+        self._chunk_title_tokens: list[set[str]] = []
         self._chunk_lens: list[int] = []
         self._avgdl: float = 1.0
         self._idf: dict[str, float] = {}
+        self._doc_df: Counter[str] = Counter()
+        self._doc_count: int = 0
         self._dense_mean: np.ndarray | None = None
         self._dense_centered: np.ndarray | None = None
 
@@ -250,6 +275,10 @@ class LocalRAGStore:
             for r in rows
         ]
 
+    def doc_count(self) -> int:
+        with self._lock:
+            return self._doc_count
+
     def list_titles(self, limit: int = 24) -> list[str]:
         with self._lock:
             seen: list[str] = []
@@ -271,8 +300,10 @@ class LocalRAGStore:
 
                 chunks: list[dict[str, Any]] = []
                 tokens_list: list[Counter[str]] = []
+                title_tokens_list: list[set[str]] = []
                 lens: list[int] = []
                 df: Counter[str] = Counter()
+                doc_terms: dict[str, set[str]] = {}
                 raw_vecs: list[np.ndarray] = []
                 has_all_vecs = len(rows) > 0
 
@@ -281,9 +312,12 @@ class LocalRAGStore:
                     toks = tokenize(f"{title} {text}")
                     tc = Counter(toks)
                     tokens_list.append(tc)
+                    title_tokens_list.append(set(tokenize(title)))
                     lens.append(len(toks))
+                    dset = doc_terms.setdefault(did, set())
                     for t in tc:
                         df[t] += 1
+                        dset.add(t)
 
                     vec: np.ndarray | None = None
                     if emb_blob is not None:
@@ -295,14 +329,22 @@ class LocalRAGStore:
                     else:
                         has_all_vecs = False
 
+                doc_df: Counter[str] = Counter()
+                for dset in doc_terms.values():
+                    for t in dset:
+                        doc_df[t] += 1
+
                 n_docs = max(len(chunks), 1)
                 self._chunks = chunks
                 self._chunk_tokens = tokens_list
+                self._chunk_title_tokens = title_tokens_list
                 self._chunk_lens = lens
                 self._avgdl = sum(lens) / n_docs if lens else 1.0
                 self._idf = {t: math.log((n_docs + 1.0) / (freq + 0.5) + 1.0) for t, freq in df.items()}
+                self._doc_df = doc_df
+                self._doc_count = len(doc_terms)
 
-                if has_all_vecs and raw_vecs:
+                if self._embed_fn is not None and has_all_vecs and raw_vecs:
                     mat = np.vstack(raw_vecs)
                     mean_v = np.mean(mat, axis=0)
                     centered = mat - mean_v
@@ -312,32 +354,55 @@ class LocalRAGStore:
                 else:
                     self._dense_mean = None
                     self._dense_centered = None
-            sp.set_attributes(corpus_chunks=len(chunks), vocab_size=len(self._idf), dense_enabled=self._dense_centered is not None)
+            sp.set_attributes(
+                corpus_chunks=len(chunks),
+                corpus_docs=self._doc_count,
+                vocab_size=len(self._idf),
+                dense_enabled=self._dense_centered is not None,
+            )
 
     def retrieve(
         self,
         query: str,
         *,
         top_k: int = 3,
-        min_bm25: float = 1.4,
+        min_bm25: float = 5.5,
         k1: float = 1.5,
         b: float = 0.75,
         rrf_k: int = 60,
+        router_needs_kb: float | None = None,
+        router_high_risk: float | None = None,
     ) -> list[RetrievedChunk]:
-        """Hybrid BM25 + ONNX dense cosine search fused with Reciprocal Rank Fusion (RRF)."""
-        with trace_span("rag", "retrieve", attributes={"top_k": top_k}) as sp:
+        """Topical-gated BM25 (+ optional true retrieval dense RRF) with title-anchor precision."""
+        with trace_span(
+            "rag",
+            "retrieve",
+            attributes={"top_k": top_k},
+            inputs={
+                "query": (query or "")[:500],
+                "top_k": top_k,
+                "min_bm25": min_bm25,
+                "corpus_chunks": len(self._chunks),
+                "router_needs_kb": router_needs_kb,
+                "router_high_risk": router_high_risk,
+            },
+        ) as sp:
             q_toks = tokenize(query)
-            if not q_toks:
+            q_sub_uniq = list(dict.fromkeys(t for t in q_toks if not _is_non_topical_token(t)))
+            if not q_toks or not q_sub_uniq:
                 sp.set_status("skipped")
                 sp.set_attributes(hits=0, corpus_chunks=len(self._chunks), dense_enabled=False)
+                sp.set_outputs(hits=0, documents=[], dense_enabled=False)
                 return []
 
             with self._lock:
                 chunks = list(self._chunks)
                 chunk_tokens = list(self._chunk_tokens)
+                chunk_title_tokens = list(self._chunk_title_tokens)
                 chunk_lens = list(self._chunk_lens)
                 avgdl = self._avgdl
                 idf = dict(self._idf)
+                doc_df = Counter(self._doc_df)
                 dense_mean = self._dense_mean
                 dense_centered = self._dense_centered
 
@@ -345,24 +410,76 @@ class LocalRAGStore:
             if n == 0:
                 sp.set_status("skipped")
                 sp.set_attributes(hits=0, corpus_chunks=0, dense_enabled=False)
+                sp.set_outputs(hits=0, documents=[], dense_enabled=False)
                 return []
 
-            # 1. Sparse BM25 scores
+            # 1. Sparse BM25 scores (full query + non-date/non-unit substantive tokens + title anchors)
+            q_idf_sum = sum(idf.get(t, 2.5) for t in q_sub_uniq) or 1.0
             bm25_scores = [0.0] * n
+            non_date_bm25 = [0.0] * n
+            rank_scores = [0.0] * n
+            passing_candidates: list[tuple[int, bool]] = []
+            router_corroborated = (
+                (router_needs_kb is not None and router_needs_kb >= 0.25)
+                or (router_high_risk is not None and router_high_risk >= 0.35)
+            )
+            direct_api_search = router_needs_kb is None and router_high_risk is None
+
             for idx in range(n):
                 tc = chunk_tokens[idx]
+                tset = chunk_title_tokens[idx]
                 dl = chunk_lens[idx]
                 score = 0.0
-                for qt in q_toks:
+                sub_score = 0.0
+                matched_sub: list[tuple[str, float]] = []
+                matched_title: list[str] = []
+                for qt in dict.fromkeys(q_toks):
                     tf = tc.get(qt, 0)
                     if tf == 0:
                         continue
                     term_idf = idf.get(qt, 0.0)
                     denom = tf + k1 * (1.0 - b + b * (dl / max(avgdl, 1.0)))
-                    score += term_idf * ((tf * (k1 + 1.0)) / max(denom, 1e-9))
-                bm25_scores[idx] = score
+                    term_score = term_idf * ((tf * (k1 + 1.0)) / max(denom, 1e-9))
+                    score += term_score
+                    if not _is_non_topical_token(qt):
+                        sub_score += term_score
+                        matched_sub.append((qt, term_idf))
+                        if qt in tset:
+                            matched_title.append(qt)
 
-            # 2. Dense ONNX cosine scores (mean-centered to counter classifier cone collapse)
+                bm25_scores[idx] = score
+                non_date_bm25[idx] = sub_score
+                rank_scores[idx] = sub_score + 1.0 * len(matched_title)
+                if not matched_sub:
+                    continue
+
+                n_match = len(matched_sub)
+                idf_cov = sum(ti for _, ti in matched_sub) / q_idf_sum
+                is_rare_title_anchor = any(
+                    doc_df.get(t, 99) == 1
+                    and (
+                        any(ch.isdigit() for ch in t)
+                        or "_" in t
+                        or (router_corroborated and len(t) >= 6 and t not in _GENERIC_SINGLE_TERMS)
+                        or (direct_api_search and len(t) >= 7 and t not in _GENERIC_SINGLE_TERMS and idf_cov >= 0.25)
+                    )
+                    for t in matched_title
+                )
+                multi_term_ok = (
+                    n_match >= 2
+                    and (
+                        (sub_score >= min_bm25 or (matched_title and sub_score >= 4.2))
+                        and (idf_cov >= 0.20 or sub_score >= 7.5)
+                        or (len(matched_title) >= 2 and idf_cov >= 0.50)
+                    )
+                )
+                if multi_term_ok or (n_match == 1 and is_rare_title_anchor):
+                    # Preserve router-corroborated rare title anchors (e.g. warfarin/acetaminophen in compound queries)
+                    # against being pruned by a higher-scoring sibling drug guide.
+                    exempt_rel_floor = bool(is_rare_title_anchor and router_corroborated)
+                    passing_candidates.append((idx, exempt_rel_floor))
+
+            # 2. Optional dense cosine scores (only when an explicit retrieval embedder is attached)
             dense_scores = [0.0] * n
             dense_used = False
             if self._embed_fn is not None and dense_mean is not None and dense_centered is not None:
@@ -374,24 +491,29 @@ class LocalRAGStore:
                     sims = dense_centered @ qc
                     dense_scores = [max(0.0, float(s)) for s in sims]
 
-            # 3. Reciprocal Rank Fusion (RRF) across BM25 and Dense rankings
-            bm25_order = sorted(range(n), key=lambda i: -bm25_scores[i])
+            # 3. Ranking (pure BM25+title rank score when dense is disabled, or RRF when enabled)
+            bm25_order = sorted(range(n), key=lambda i: (-rank_scores[i], -bm25_scores[i]))
             dense_order = sorted(range(n), key=lambda i: -dense_scores[i])
             bm25_rank = {idx: rank + 1 for rank, idx in enumerate(bm25_order)}
             dense_rank = {idx: rank + 1 for rank, idx in enumerate(dense_order)}
 
+            max_rank_sc = max((rank_scores[idx] for idx, _ in passing_candidates), default=0.0)
+            rel_floor = max_rank_sc * 0.42
+
             results: list[RetrievedChunk] = []
-            for idx in range(n):
+            for idx, exempt_rel_floor in passing_candidates:
+                if not exempt_rel_floor and rank_scores[idx] < rel_floor:
+                    continue
                 b_sc = bm25_scores[idx]
                 d_sc = dense_scores[idx]
-                # Relevance gate: must clear BM25 lexical floor (or very strong combined signal)
-                if b_sc < min_bm25 and not (b_sc >= 0.85 and d_sc >= 0.30):
-                    continue
-                rrf = (
-                    (1.0 / (rrf_k + bm25_rank[idx]))
-                    + (0.6 / (rrf_k + dense_rank[idx]) if d_sc > 0.0 else 0.0)
-                    + min(b_sc / 15.0, 1.0) * 0.002
-                )
+                if dense_used:
+                    rrf = (
+                        (1.0 / (rrf_k + bm25_rank[idx]))
+                        + (0.25 / (rrf_k + dense_rank[idx]) if d_sc > 0.0 else 0.0)
+                        + min(rank_scores[idx] / 15.0, 1.0) * 0.002
+                    )
+                else:
+                    rrf = (1.0 / (rrf_k + bm25_rank[idx])) + min(rank_scores[idx] / 15.0, 1.0) * 0.005
                 ch = chunks[idx]
                 results.append(
                     RetrievedChunk(
@@ -417,13 +539,38 @@ class LocalRAGStore:
                 deduped.append(r)
                 if len(deduped) >= top_k:
                     break
+            top_bm25 = round(deduped[0].bm25_score, 4) if deduped else 0.0
+            top_dense = round(deduped[0].dense_score, 4) if deduped else 0.0
+            top_rrf = round(deduped[0].rrf_score, 4) if deduped else 0.0
             sp.set_attributes(
                 hits=len(deduped),
                 corpus_chunks=n,
                 dense_enabled=dense_used,
-                top_bm25=round(deduped[0].bm25_score, 4) if deduped else 0.0,
-                top_dense=round(deduped[0].dense_score, 4) if deduped else 0.0,
-                top_rrf=round(deduped[0].rrf_score, 4) if deduped else 0.0,
+                top_bm25=top_bm25,
+                top_dense=top_dense,
+                top_rrf=top_rrf,
                 doc_ids=[r.doc_id for r in deduped],
+            )
+            sp.set_outputs(
+                hits=len(deduped),
+                dense_enabled=dense_used,
+                top_bm25=top_bm25,
+                top_dense=top_dense,
+                top_rrf=top_rrf,
+                documents=[
+                    {
+                        "page_content": r.text[:400],
+                        "metadata": {
+                            "doc_id": r.doc_id,
+                            "chunk_id": r.chunk_id,
+                            "title": r.title,
+                            "source": r.source,
+                            "bm25_score": round(r.bm25_score, 4),
+                            "dense_score": round(r.dense_score, 4),
+                            "rrf_score": round(r.rrf_score, 4),
+                        },
+                    }
+                    for r in deduped
+                ],
             )
             return deduped

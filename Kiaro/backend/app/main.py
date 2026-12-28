@@ -107,7 +107,8 @@ def create_app(
         borderline_threshold=cfg.prompt_guard_borderline_threshold,
     )
 
-    rag = rag_store or LocalRAGStore(cfg.rag_db_path, embed_fn=getattr(gate_bundle, "embed_text", None))
+    # Do not wire kairo-embed-simple-gate (complexity classifier) as a dense RAG encoder.
+    rag = rag_store or LocalRAGStore(cfg.rag_db_path, embed_fn=None)
 
     orch = orchestrator or KairoOrchestrator(
         hub=provider_hub,
