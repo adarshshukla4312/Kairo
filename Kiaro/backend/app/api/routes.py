@@ -1004,7 +1004,7 @@ def build_router(
             "router_model": (
                 "@cf/cloudflare/clef-omni"
                 if settings.decision_provider == "cf_clef"
-                else (settings.drex_model if settings.decision_provider == "drex" else "sarvam:clef")
+                else settings.drex_model
             ),
             "llm_primary_provider": settings.llm_primary_provider,
             "fast_model": "qwen/qwen3.8-27b",

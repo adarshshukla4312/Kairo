@@ -42,7 +42,6 @@ PROD_PRICE_PER_M: dict[str, tuple[float, float]] = {
     "deepseekv4.1-flash-1017-interactive": (0.27, 1.12),
     "deepseekv4.1-flash-1017": (0.15, 0.59),
     "deepseekv4.1-flash-1214": (0.15, 0.59),
-    "clef": (0.21, 0.0),
     # Nace.AI Drex
     "drex-max-v2.5": (0.035, 0.0),
 }
@@ -1600,91 +1599,6 @@ class ProviderHub:
                     span_id=sp.span_id,
                 )
 
-    def call_sarvam_clef(
-        self,
-        query: str,
-        *,
-        input_mode: InputMode = InputMode.TEXT,
-        has_captured_frame: bool = False,
-        stt: STTTelemetry | None = None,
-        kb_titles: list[str] | None = None,
-        timeout: float = 6.0,
-    ) -> tuple[ControlPlaneSignals, CallTelemetry]:
-        url = f"{self._settings.sarvam_base_url.rstrip('/')}/systemone"
-        headers = {
-            "Authorization": f"Bearer {self._settings.sarvam_api_key.strip()}",
-            "Content-Type": "application/json",
-        }
-        state_obj, questions = _build_router_state_and_questions(
-            query,
-            input_mode=input_mode,
-            has_captured_frame=has_captured_frame,
-            stt=stt,
-            kb_titles=kb_titles,
-            compact=False,
-        )
-        with trace_span(
-            "provider.sarvam",
-            "decision_route",
-            attributes={"model": "clef", "input_mode": input_mode.value, "has_captured_frame": has_captured_frame, "question_count": len(questions)},
-            inputs={"provider": "sarvam", "model": "clef", "state": {**state_obj, "user_query": _sanitize_text_for_trace(query, max_chars=800)}, "question_names": list(questions.keys())},
-        ) as sp:
-            t0 = time.perf_counter()
-            try:
-                resp = self._session().post(
-                    url,
-                    headers=headers,
-                    json={"model": "clef", "state": state_obj, "questions": questions},
-                    timeout=timeout,
-                )
-                wall_ms = (time.perf_counter() - t0) * 1000.0
-                if resp.status_code != 200:
-                    err = f"HTTP {resp.status_code}"
-                    sp.set_status("fallback")
-                    sp.set_attributes(http_status=resp.status_code, ok=False, fallback_used=True, error=err)
-                    sp.set_outputs(ok=False, http_status=resp.status_code, fallback_used=True, error=err)
-                    return self._fallback_signals(query), CallTelemetry(
-                        provider="sarvam",
-                        model="clef",
-                        role="router",
-                        wall_ms=round(wall_ms, 1),
-                        total_attempt_wall_ms=round(wall_ms, 1),
-                        ok=False,
-                        error=err,
-                        span_id=sp.span_id,
-                    )
-                body = resp.json()
-                ans = body.get("answers") or {}
-                in_tok = int((body.get("usage") or {}).get("input_tokens") or 0)
-                pin, _ = PROD_PRICE_PER_M.get("clef", (0.21, 0.0))
-                usd = (in_tok * pin) / 1_000_000.0 if in_tok else CLEF_EQUIV_USD
-                signals = _parse_decision_answers(ans)
-                return signals, self._finish_router_span(
-                    sp,
-                    provider="sarvam",
-                    model="clef",
-                    signals=signals,
-                    wall_ms=wall_ms,
-                    equiv_usd=usd,
-                    input_tokens=in_tok,
-                )
-            except Exception as exc:
-                wall_ms = (time.perf_counter() - t0) * 1000.0
-                err = str(exc)[:120]
-                sp.set_status("fallback")
-                sp.set_attributes(ok=False, fallback_used=True, error=err)
-                sp.set_outputs(ok=False, fallback_used=True, error=err)
-                return self._fallback_signals(query), CallTelemetry(
-                    provider="sarvam",
-                    model="clef",
-                    role="router",
-                    wall_ms=round(wall_ms, 1),
-                    total_attempt_wall_ms=round(wall_ms, 1),
-                    ok=False,
-                    error=err,
-                    span_id=sp.span_id,
-                )
-
     def call_decision_router(
         self,
         query: str,
@@ -1695,13 +1609,12 @@ class ProviderHub:
         kb_titles: list[str] | None = None,
         timeout: float = 6.0,
     ) -> tuple[ControlPlaneSignals, CallTelemetry]:
-        """Dispatch Stage-1 routing based on DECISION_PROVIDER with ordered cross-provider failover."""
+        """Dispatch Stage-1 routing between Cloudflare Clef-Omni and Nace.AI Drex only (never Sarvam Clef)."""
         pref = self._settings.decision_provider
-        order: list[str] = [pref, *[p for p in ("cf_clef", "drex", "sarvam_clef") if p != pref]]
+        order: list[str] = [pref, *[p for p in ("cf_clef", "drex") if p != pref]]
         fn_map = {
             "cf_clef": (self.cloudflare_configured, self.call_clef),
             "drex": (self.drex_configured, self.call_drex),
-            "sarvam_clef": (self.sarvam_configured, self.call_sarvam_clef),
         }
         last_result: tuple[ControlPlaneSignals, CallTelemetry] | None = None
         for name in order:

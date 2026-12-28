@@ -276,6 +276,29 @@ def test_drex_compact_router_parses_signals() -> None:
     assert sig.complexity_choice == "high"
 
 
+def test_decision_router_never_calls_sarvam_clef_on_failover() -> None:
+    hosts: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        hosts.append(f"{req.url.host}{req.url.path}")
+        if req.url.host == "api.sarvam.ai":
+            raise AssertionError("Must never call Sarvam Clef")
+        return httpx.Response(503, json={"error": "down"})
+
+    hub = ProviderHub(
+        _mock_settings(decision_provider="cf_clef"),
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    sig, tel = hub.call_decision_router("Can I take Advil?")
+    assert tel.ok is False
+    assert sig.fallback_used is True
+    assert not hasattr(hub, "call_sarvam_clef")
+    assert all("api.sarvam.ai" not in h for h in hosts)
+    assert len(hosts) == 2
+    assert "api.cloudflare.com" in hosts[0]
+    assert "drex.nace.ai" in hosts[1]
+
+
 def test_firecrawl_rpm_limiter_and_tavily_cache_key() -> None:
     hosts: list[str] = []
 

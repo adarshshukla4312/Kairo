@@ -82,7 +82,7 @@ class Settings(BaseSettings):
     firecrawl_api_key: str = Field(default="")
     hf_token: str = Field(default="")
 
-    decision_provider: Literal["cf_clef", "drex", "sarvam_clef"] = Field(default="cf_clef")
+    decision_provider: Literal["cf_clef", "drex"] = Field(default="cf_clef")
     llm_primary_provider: Literal["groq", "sarvam"] = Field(default="groq")
     sarvam_base_url: str = Field(default="https://api.sarvam.ai/v2")
     sarvam_fast_model: str = Field(default="sarvam-105b-conversations")
