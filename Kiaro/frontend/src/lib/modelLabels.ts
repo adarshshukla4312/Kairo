@@ -9,7 +9,16 @@ export function isLlmProvider(provider: string | undefined): boolean {
 export function humanizeModelName(model: string): string {
   const m = (model || "").toLowerCase();
   // Active v5 stack
+  if (m.includes("gemma4") || m.includes("gemma-4-31b") || m.includes("gemma-4")) {
+    return "Gemma 4 31B (Sarvam AI)";
+  }
   if (m.includes("sarvam-105b-conversations")) return "Sarvam 105B Conversations";
+  if (
+    m.includes("deepseekv4.1-flash-1017-interactive") ||
+    m.includes("deepseek-v4.1-flash-1017-interactive")
+  ) {
+    return "DeepSeek V4.1 Flash 1017 Interactive (Sarvam AI)";
+  }
   if (m.includes("deepseekv4.1-flash-1017") || m.includes("deepseek-v4.1-flash-1017")) {
     return "DeepSeek V4.1 Flash 1017 (Sarvam)";
   }
@@ -39,7 +48,16 @@ export function humanizeModelName(model: string): string {
 
 export function shortModelName(model: string): string {
   const m = (model || "").toLowerCase();
+  if (m.includes("gemma4") || m.includes("gemma-4-31b") || m.includes("gemma-4")) {
+    return "Gemma 4 31B";
+  }
   if (m.includes("sarvam-105b-conversations")) return "Sarvam 105B";
+  if (
+    m.includes("deepseekv4.1-flash-1017-interactive") ||
+    m.includes("deepseek-v4.1-flash-1017-interactive")
+  ) {
+    return "DeepSeek V4.1 Interactive";
+  }
   if (m.includes("deepseekv4.1-flash-1017") || m.includes("deepseek-v4.1-flash-1017")) {
     return "DeepSeek V4.1 1017";
   }
@@ -64,7 +82,14 @@ export function shortModelName(model: string): string {
 
 export function timelineModelName(model: string): string {
   const m = (model || "").toLowerCase();
+  if (m.includes("gemma4") || m.includes("gemma-4-31b") || m.includes("gemma-4")) return "Gemma 4";
   if (m.includes("sarvam-105b-conversations")) return "Sarvam 105B";
+  if (
+    m.includes("deepseekv4.1-flash-1017-interactive") ||
+    m.includes("deepseek-v4.1-flash-1017-interactive")
+  ) {
+    return "DS V4.1 Int";
+  }
   if (m.includes("deepseekv4.1-flash-1017") || m.includes("deepseek-v4.1-flash-1017")) return "DS V4.1";
   if (m.includes("deepseekv4.1-flash-1214") || m.includes("deepseek-v4.1-flash-1214")) return "Vision V4.1";
   if (m.includes("qwen3.8-27b")) return "Qwen 27B";
@@ -78,8 +103,17 @@ export function timelineModelName(model: string): string {
 
 export function friendlyModelDesc(model: string): string {
   const m = (model || "").toLowerCase();
+  if (m.includes("gemma4") || m.includes("gemma-4-31b") || m.includes("gemma-4")) {
+    return "Gemma 4 31B (Sarvam AI multimodal vision)";
+  }
   if (m.includes("sarvam-105b-conversations")) {
     return "Sarvam 105B Conversations (cross-family verifier & failover)";
+  }
+  if (
+    m.includes("deepseekv4.1-flash-1017-interactive") ||
+    m.includes("deepseek-v4.1-flash-1017-interactive")
+  ) {
+    return "DeepSeek V4.1 Flash 1017 Interactive (Sarvam AI vision fallback)";
   }
   if (m.includes("deepseekv4.1-flash-1017") || m.includes("deepseek-v4.1-flash-1017")) {
     return "DeepSeek V4.1 Flash 1017 (Sarvam reasoning failover)";

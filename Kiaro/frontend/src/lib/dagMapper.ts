@@ -5,6 +5,7 @@ import {
   humanizeRouterName,
   humanizeSearchProvider,
   isLlmProvider,
+  shortModelName as shortModel,
 } from "./modelLabels";
 
 export interface StageDetailMetric {
@@ -602,9 +603,44 @@ export function mapTraceToStages(trace: TelemetryTrace): MappedStage[] {
     { label: "Target response time", value: `<= ${(trace.sla_ms / 1000).toFixed(1)}s` },
   ];
   if (trace.image_sent_kb > 0) {
+    const imgSpans = (trace.spans || []).filter(
+      (s) => s.component === "media" && s.operation === "compress_vlm"
+    );
+    const prepClasses = Array.from(
+      new Set(
+        imgSpans
+          .map((s) => s.attributes?.prep_class)
+          .filter((v): v is string => typeof v === "string" && v.length > 0)
+      )
+    );
+    const codecs = Array.from(
+      new Set(
+        imgSpans
+          .map((s) => {
+            const c = s.attributes?.codec;
+            if (typeof c !== "string" || !c) return "";
+            return c.toUpperCase();
+          })
+          .filter((v) => v.length > 0)
+      )
+    );
+    const cacheHits = imgSpans.filter((s) => s.attributes?.cache_hit === true).length;
+    const allCached = imgSpans.length > 0 && cacheHits === imgSpans.length;
+    const someCached = cacheHits > 0 && !allCached;
+    const allPassthrough =
+      imgSpans.length > 0 && imgSpans.every((s) => s.attributes?.passthrough === true);
+
+    const details: string[] = [];
+    if (trace.image_profile) details.push(trace.image_profile);
+    if (prepClasses.length > 0) details.push(prepClasses.join(", "));
+    if (codecs.length > 0) details.push(codecs.join(", "));
+    if (allCached) details.push("cached");
+    else if (someCached) details.push(`${cacheHits}/${imgSpans.length} cached`);
+    else if (allPassthrough) details.push("passthrough");
+
     stage3Metrics.push({
       label: "Image payload",
-      value: `${trace.image_sent_kb} KB sent (${trace.image_profile})`,
+      value: `${trace.image_sent_kb} KB sent${details.length > 0 ? ` (${details.join(" · ")})` : ""}`,
       highlight: "good",
     });
   }
@@ -624,7 +660,9 @@ export function mapTraceToStages(trace: TelemetryTrace): MappedStage[] {
   // Stage 4: Generating & Verifying Response (with parallel children if P4)
   // -------------------------------------------------------------------------
   const llmCalls = trace.calls.filter((c) => isLlmProvider(c.provider));
-  const primaryCall = llmCalls.find((c) => c.role === "primary" || c.role === "primary_hedge");
+  const primaryCall =
+    llmCalls.find((c) => c.role === "primary_hedge" && c.ok) ||
+    llmCalls.find((c) => c.role === "primary" || c.role === "primary_hedge");
   const verifierCall = llmCalls.find((c) => c.role === "verifier");
   const adjudicatorCall = llmCalls.find((c) => c.role === "adjudicator" || c.role === "escalated");
 
@@ -683,16 +721,25 @@ export function mapTraceToStages(trace: TelemetryTrace): MappedStage[] {
       children: genChildren,
     });
   } else if (primaryCall) {
+    const isHedge = primaryCall.role === "primary_hedge" || trace.hedged;
+    const primaryLabel =
+      primaryCall.role === "primary_hedge" ? shortModel(primaryCall.model) : humanizeModelName(primaryCall.model);
     stages.push({
       id: "stage-4",
       iconKey: "brain",
       title: `Stage 4: ${getPlanLabel(trace.plan)}`,
-      verdict: trace.hedged ? "Delivered via fast backup" : primaryCall.ok ? "Completed cleanly" : "Fallback triggered",
-      outcome: trace.hedged || !primaryCall.ok ? "warning" : "passed",
+      verdict: isHedge
+        ? `Delivered via fast backup · ${shortModel(primaryCall.model)}`
+        : primaryCall.ok
+        ? "Completed cleanly"
+        : "Fallback triggered",
+      outcome: isHedge || !primaryCall.ok ? "warning" : "passed",
       durationMs: primaryCall.wall_ms,
-      summary: `Generated the response using ${humanizeModelName(primaryCall.model)}.`,
+      summary: isHedge
+        ? `Generated the response via hedge failover using ${primaryLabel}.`
+        : `Generated the response using ${primaryLabel}.`,
       metrics: [
-        { label: "Model", value: humanizeModelName(primaryCall.model) },
+        { label: "Model", value: primaryLabel },
         { label: "Tokens used", value: `${trace.total_tokens}` },
       ],
       children: adjudicatorCall
@@ -700,11 +747,11 @@ export function mapTraceToStages(trace: TelemetryTrace): MappedStage[] {
             {
               id: "s4-esc",
               iconKey: "check",
-              title: `Escalation · ${humanizeModelName(adjudicatorCall.model)}`,
+              title: `Escalation · ${shortModel(adjudicatorCall.model)}`,
               verdict: adjudicatorCall.ok ? "Completed via upgraded tier" : "Escalation attempted",
               outcome: "warning",
               durationMs: adjudicatorCall.wall_ms,
-              summary: "Escalated automatically to a stronger or fallback model within the latency budget.",
+              summary: `Escalated automatically to ${shortModel(adjudicatorCall.model)} within the latency budget.`,
             },
           ]
         : undefined,

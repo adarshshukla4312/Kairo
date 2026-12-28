@@ -49,6 +49,13 @@ function fmtDur(ms: number): string {
   return `${(ms / 1000).toFixed(2)}s`;
 }
 
+function fmtMs(ms: number): string {
+  if (ms <= 0) return "0 ms";
+  if (ms < 0.05) return "< 0.1 ms";
+  if (ms < 10) return `${ms.toFixed(1)} ms`;
+  return fmtDur(ms);
+}
+
 function humanVetoShort(reason: string | null): string {
   if (!reason) return "Full route";
   if (reason.includes("high_risk")) return "Safety topic";
@@ -266,7 +273,11 @@ function buildNarrative(trace: TelemetryTrace): { headline: string; narrative: s
     };
   }
   if (trace.plan === "P_VISION_LARGE" || trace.plan === "P_VISION_SMALL") {
-    const vis = (trace.calls || []).find((c) => isLlmProvider(c.provider) && (c.role === "primary" || c.role === "escalated"));
+    const visCalls = (trace.calls || []).filter((c) => isLlmProvider(c.provider));
+    const vis =
+      visCalls.find((c) => c.role === "primary_hedge" && c.ok) ||
+      visCalls.find((c) => c.role === "escalated" && c.ok) ||
+      visCalls.find((c) => c.role === "primary" || c.role === "primary_hedge" || c.role === "escalated");
     const visLabel = vis ? shortModel(vis.model) : "our multimodal vision model";
     return {
       headline: `Read your image safely in ${dur}`,
@@ -685,8 +696,71 @@ export function mapTraceToTimeline(trace: TelemetryTrace): HumanTimelineDag {
     }
 
     if (trace.image_sent_kb > 0) {
-      const imgEnd = Math.max(s2End, s1End + 8);
+      const compressSpans = (trace.spans || []).filter(
+        (s) => s.component === "media" && s.operation === "compress_vlm"
+      );
+      const hasSpan = compressSpans.length > 0;
+      const imgDurMs = hasSpan
+        ? Math.max(...compressSpans.map((s) => (typeof s.duration_ms === "number" ? s.duration_ms : 0)))
+        : 0;
+      const cacheHitCount = compressSpans.filter((s) => s.attributes?.cache_hit === true).length;
+      const allCached = hasSpan && cacheHitCount === compressSpans.length;
+      const someCached = cacheHitCount > 0 && !allCached;
+      const allPassthrough =
+        hasSpan && compressSpans.every((s) => s.attributes?.passthrough === true);
+      const prepClasses = Array.from(
+        new Set(
+          compressSpans
+            .map((s) => s.attributes?.prep_class)
+            .filter((v): v is string => typeof v === "string" && v.length > 0)
+        )
+      );
+      const codecs = Array.from(
+        new Set(
+          compressSpans
+            .map((s) => {
+              const c = s.attributes?.codec;
+              if (typeof c !== "string" || !c) return "";
+              const q = s.attributes?.quality;
+              return typeof q === "number" ? `${c.toUpperCase()} q=${q}` : c.toUpperCase();
+            })
+            .filter((v) => v.length > 0)
+        )
+      );
+
+      const durationLabel = hasSpan
+        ? allCached
+          ? `${fmtMs(imgDurMs)} (cached)`
+          : someCached
+            ? `${fmtMs(imgDurMs)} (${cacheHitCount}/${compressSpans.length} cached)`
+            : allPassthrough
+              ? `${fmtMs(imgDurMs)} (passthrough)`
+              : fmtMs(imgDurMs)
+        : "< 10 ms";
+
+      const imgEnd = Math.max(s2End, s1End + (hasSpan ? Math.max(2, imgDurMs) : 8));
       s2End = imgEnd;
+      const imgMetrics: StageDetailMetric[] = [
+        { label: "Size change", value: `${trace.image_raw_kb} KB -> ${trace.image_sent_kb} KB` },
+      ];
+      if (prepClasses.length > 0) {
+        imgMetrics.push({ label: "Prep class", value: prepClasses.join(", ") });
+      }
+      if (codecs.length > 0) {
+        imgMetrics.push({ label: "Codec", value: codecs.join(", ") });
+      }
+      if (allCached) {
+        imgMetrics.push({ label: "Cache", value: "Hit (pre-warmed)", highlight: "good" });
+      } else if (someCached) {
+        imgMetrics.push({
+          label: "Cache",
+          value: `${cacheHitCount}/${compressSpans.length} hit`,
+          highlight: "good",
+        });
+      } else if (allPassthrough) {
+        imgMetrics.push({ label: "Mode", value: "Passthrough (no re-encode)", highlight: "good" });
+      }
+
       s2Children.push({
         id: "s2-img",
         label: "Image prep",
@@ -695,20 +769,29 @@ export function mapTraceToTimeline(trace: TelemetryTrace): HumanTimelineDag {
         end: imgEnd,
         kind: "io",
         status: "ok",
-        detail: trace.image_kb_saved > 0 ? `Saved ${trace.image_kb_saved} KB` : `${trace.image_sent_kb} KB`,
+        displayDur: durationLabel,
+        detail: allCached
+          ? "Cached"
+          : allPassthrough
+            ? "Passthrough"
+            : trace.image_kb_saved > 0
+              ? `Saved ${trace.image_kb_saved} KB`
+              : `${trace.image_sent_kb} KB`,
       });
       detailsById["s2-img"] = {
         id: "s2-img",
         stepGroup: "Stage 2 · Vision Optimizer",
         title: "Adaptive Image Compression",
-        badge: `${trace.image_sent_kb} KB sent`,
+        badge: allCached ? `${trace.image_sent_kb} KB cached` : `${trace.image_sent_kb} KB sent`,
         outcome: "passed",
-        durationLabel: "< 10 ms",
-        whatHappened: `Resized your image locally from ${trace.image_raw_kb} KB down to ${trace.image_sent_kb} KB, preserving sharp detail tuned for ${trace.plan === "P_VISION_LARGE" ? "small-print text and labels" : "general object recognition"}.`,
-        whyChosen: "Trimming bloated upload pixels speeds up vision inference and saves token cost while keeping text legible.",
-        metrics: [
-          { label: "Size change", value: `${trace.image_raw_kb} KB -> ${trace.image_sent_kb} KB` },
-        ],
+        durationLabel,
+        whatHappened: allCached
+          ? `Served pre-warmed ${trace.image_sent_kb} KB payload from the VLM cache (originally ${trace.image_raw_kb} KB) in ${fmtMs(imgDurMs)}.`
+          : `Resized your image locally from ${trace.image_raw_kb} KB down to ${trace.image_sent_kb} KB, preserving sharp detail tuned for ${trace.plan === "P_VISION_LARGE" ? "small-print text and labels" : "general object recognition"}.`,
+        whyChosen: allCached
+          ? "Pre-warming the VLM image variant at upload time eliminates repeat decode/encode work on the inference critical path."
+          : "Trimming bloated upload pixels speeds up vision inference and saves token cost while keeping text legible.",
+        metrics: imgMetrics,
       };
     }
 
@@ -783,7 +866,9 @@ export function mapTraceToTimeline(trace: TelemetryTrace): HumanTimelineDag {
   // Stage 3: Generating & Cross-Checking the Answer
   // -----------------------------------------------------------------------
   const llmCalls = trace.calls.filter((c) => isLlmProvider(c.provider));
-  const primaryCall = llmCalls.find((c) => c.role === "primary" || c.role === "primary_hedge");
+  const primaryCall =
+    llmCalls.find((c) => c.role === "primary_hedge" && c.ok) ||
+    llmCalls.find((c) => c.role === "primary" || c.role === "primary_hedge");
   const verifierCall = llmCalls.find((c) => c.role === "verifier");
   const adjudicatorCall = llmCalls.find((c) => c.role === "adjudicator" || c.role === "escalated");
 
