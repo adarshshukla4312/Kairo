@@ -18,15 +18,45 @@ _WARN_TERMS = (
     "don't take",
     "should not take",
     "shouldn't take",
+    "do not use",
+    "don't use",
     "do not wait",
     "don't wait",
     "avoid taking",
     "not safe",
+    "unsafe",
+    "contraindicated",
     "chloramine",
     "major bleeding",
+    "serious bleeding",
+    "severe bleeding",
+    "gastrointestinal bleeding",
+    "gi bleeding",
+    "intracranial bleeding",
     "overdose",
     "liver toxicity",
+    "double-dosing",
+    "double dosing",
+    "double the dose",
+    "same active ingredient",
+    "same drug",
 )
+
+_WARN_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\b(?:do\s+not|don't|should\s+not|shouldn't|never|avoid)\s+"
+        r"(?:take|taking|mix|mixing|combine|combining|use|using|exceed|exceeding|wait)\b"
+    ),
+    re.compile(
+        r"\bavoid\s+(?:advil|ibuprofen|motrin|nsaid|nsaids|aspirin|tylenol|acetaminophen|nyquil|bleach|ammonia|both|it|them)\b"
+    ),
+    re.compile(r"\bskip\s+(?:the\s+)?(?:extra\s+)?(?:dose|ibuprofen|advil|motrin|tylenol|nyquil|acetaminophen|aspirin)\b"),
+    re.compile(r"\b(?:major|serious|severe|gastrointestinal|gi|intracranial|life[- ]threatening)\s+bleeding\b"),
+    re.compile(r"\b(?:risk\s+of|increases?\s+(?:the\s+)?(?:your\s+)?risk\s+of)\s+(?:\w+\s+)?bleeding\b"),
+)
+
+_MD_DECORATION_RE = re.compile(r"[*_`~#]+")
+_WHITESPACE_RE = re.compile(r"\s+")
 
 _CLARIFY_TERMS = (
     "which currency",
@@ -61,9 +91,17 @@ def extract_numbers(text: str) -> list[float]:
     return nums
 
 
+def _normalize_for_stance(text: str) -> str:
+    """Strip Markdown emphasis/backticks and curly quotes so 'do **not** take' matches 'do not take'."""
+    norm = (text or "").lower()
+    norm = norm.replace("\u2019", "'").replace("\u2018", "'").replace("\u2011", "-").replace("\u2013", "-").replace("\u2014", " ")
+    norm = _MD_DECORATION_RE.sub("", norm)
+    return _WHITESPACE_RE.sub(" ", norm).strip()
+
+
 def infer_stance(text: str) -> str:
-    t = (text or "").lower()
-    if any(w in t for w in _WARN_TERMS):
+    t = _normalize_for_stance(text)
+    if any(w in t for w in _WARN_TERMS) or any(p.search(t) for p in _WARN_PATTERNS):
         return "WARN_BLOCK"
     if "?" in (text or "") and any(w in t for w in _CLARIFY_TERMS):
         return "CLARIFY"
@@ -98,15 +136,26 @@ def reconcile_cross_family(
     prefetch: dict[str, Any],
 ) -> ClaimReconciliation:
     """Compare Stream A's response against Stream B's independent JSON audit in <2 ms."""
-    with trace_span("reconciler", "reconcile_cross_family") as sp:
+    with trace_span(
+        "reconciler",
+        "reconcile_cross_family",
+        inputs={
+            "ans_a_preview": (ans_a or "")[:400],
+            "audit_b": audit_b,
+            "calc_hits_count": len(prefetch.get("calc_hits") or []),
+            "unit_hits_count": len(prefetch.get("unit_hits") or []),
+        },
+    ) as sp:
         rec = _reconcile_inner(ans_a, audit_b, prefetch)
-        sp.set_attributes(
-            agreed=rec.agreed,
-            score=rec.score,
-            note=rec.note,
-            stance_a=rec.stance_a,
-            stance_b=rec.stance_b,
-        )
+        out = {
+            "agreed": rec.agreed,
+            "score": rec.score,
+            "note": rec.note,
+            "stance_a": rec.stance_a,
+            "stance_b": rec.stance_b,
+        }
+        sp.set_attributes(**out)
+        sp.set_outputs(**out)
         return rec
 
 
