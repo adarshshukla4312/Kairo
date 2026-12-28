@@ -8,50 +8,70 @@ import { cn } from "@/lib/utils";
 const MATH_HINT_RE = /[\\^_{}=<>±×÷∑∫√∞≤≥≠≈]/;
 
 /**
- * Normalizes prose segments while protecting math spans from bullet/number rewriting
- * and escaping currency `$` tokens so prices like "$50 and $100" never render as LaTeX.
+ * Normalizes common LLM Markdown and LaTeX glitches outside fenced and inline code spans:
+ * - Protects code spans/fences with placeholders (never splitting and `.trim()`-ing fragments,
+ *   which previously stripped spaces after `- ` before inline code and collapsed nested lists).
+ * - Converts `\(...\)` and `\[...\]` into KaTeX-parsed `$...$` / `$$...$$`.
+ * - Escapes currency `$` tokens so prices never turn into math.
+ * - Fixes collapsed inline bullets, inline numbered lists, and glued `**Bottom line:**` lead-ins
+ *   using horizontal whitespace only so existing nested list indentation stays intact.
  */
-function normalizeProseSegment(seg: string): string {
-  // Replace LaTeX delimiters with placeholders so bullet splitting never touches minus signs inside equations.
+export function normalizeMarkdown(raw: string): string {
+  if (!raw) return "";
+  let out = raw.replace(/\r\n/g, "\n");
+
+  const codeSlots: string[] = [];
+  const stashCode = (code: string): string => {
+    const token = `\u0000CODE${codeSlots.length}\u0000`;
+    codeSlots.push(code);
+    return token;
+  };
+  out = out.replace(/(```[\s\S]*?```|`[^`\n]+`)/g, (match) => stashCode(match));
+
   const mathSlots: string[] = [];
-  const stash = (expr: string, display: boolean): string => {
+  const stashMath = (expr: string, display: boolean): string => {
     const inner = expr.trim();
     const token = `\u0000MATH${mathSlots.length}\u0000`;
     mathSlots.push(display ? `\n\n$$\n${inner}\n$$\n\n` : `$${inner}$`);
     return token;
   };
 
-  let out = seg;
   // Convert \[ ... \] display math (supports multi-line).
-  out = out.replace(/\\\[([\s\S]+?)\\\]/g, (_, body: string) => stash(body, true));
+  out = out.replace(/\\\[([\s\S]+?)\\\]/g, (_, body: string) => stashMath(body, true));
   // Stash existing $$ ... $$ display math untouched.
-  out = out.replace(/\$\$([\s\S]+?)\$\$/g, (_, body: string) => stash(body, true));
+  out = out.replace(/\$\$([\s\S]+?)\$\$/g, (_, body: string) => stashMath(body, true));
   // Convert \( ... \) inline math (e.g. gpt-oss-120b output).
-  out = out.replace(/\\\(([\s\S]+?)\\\)/g, (_, body: string) => stash(body, false));
+  out = out.replace(/\\\(([\s\S]+?)\\\)/g, (_, body: string) => stashMath(body, false));
 
   // Protect real single-dollar math spans and escape bare currency dollars (e.g. "$10 and $20").
   out = out.replace(/(?<!\\)\$([^$\n]+?)(?<!\\)\$/g, (full, body: string) => {
     const trimmed = body.trim();
     const looksCurrency = /^\d[\d.,]*(?:\s|$)/.test(body) && !MATH_HINT_RE.test(body);
-    if (!looksCurrency && trimmed && trimmed === body && (MATH_HINT_RE.test(body) || /^[a-zA-Z0-9\s+\-*/(),.'^_]+$/.test(body) && /[+\-*/=^_]|^[a-zA-Z]$/.test(body))) {
-      return stash(body, false);
+    if (
+      !looksCurrency &&
+      trimmed &&
+      trimmed === body &&
+      (MATH_HINT_RE.test(body) ||
+        (/^[a-zA-Z0-9\s+\-*/(),.'^_]+$/.test(body) && /[+\-*/=^_]|^[a-zA-Z]$/.test(body)))
+    ) {
+      return stashMath(body, false);
     }
     return full.replace(/\$/g, "\\$");
   });
   // Escape any remaining isolated currency sign before a digit (e.g. "$500").
   out = out.replace(/(?<!\\)\$(?=\d)/g, "\\$");
 
-  // Split inline bullets after sentence-ending punctuation when followed by an uppercase word, bold marker, code, math, or digit.
-  out = out.replace(/([.!?;:])\s+[-•]\s+(?=[A-Z0-9*`"'([\u0000])/g, "$1\n- ");
-  // Split inline numbered list items (e.g. "Step one. 2. Step two.").
-  out = out.replace(/([.!?;:])\s+(\d{1,2}\.\s+)(?=[A-Z0-9*`\u0000])/g, "$1\n$2");
+  // Split inline bullets after sentence-ending punctuation on the SAME line only (preserve indented nested lists!).
+  out = out.replace(/([.!?;:])[ \t]+[-•][ \t]+(?=[A-Z0-9*`"'([\u0000])/g, "$1\n- ");
+  // Split inline numbered list items (e.g. "Step one. 2. Step two.") on the SAME line only.
+  out = out.replace(/([.!?;:])[ \t]+(\d{1,2}\.[ \t]+)(?=[A-Z0-9*`\u0000])/g, "$1\n$2");
   // Separate common closing takeaway lead-ins onto a fresh paragraph.
   out = out.replace(
-    /([.!?])\s+(\*\*(?:Bottom line|Summary|Key takeaway|Takeaway|Safety note|Important|Warning|Note|Recommendation|Action):?\*\*)/gi,
+    /([.!?])[ \t]+(\*\*(?:Bottom line|Summary|Key takeaway|Takeaway|Safety note|Important|Warning|Note|Recommendation|Action):?\*\*)/gi,
     "$1\n\n$2"
   );
 
-  // Ensure a blank line precedes the first line of a bullet or ordered list after non-list prose.
+  // Ensure a blank line precedes the first line of a top-level bullet or ordered list after non-list prose.
   const lines = out.split("\n");
   const fixed: string[] = [];
   for (const line of lines) {
@@ -59,30 +79,18 @@ function normalizeProseSegment(seg: string): string {
     const prev = fixed.length > 0 ? fixed[fixed.length - 1] : "";
     const prevIsBlank = prev.trim() === "";
     const prevIsList = /^\s*(?:[-*+]\s+|\d{1,2}\.\s+)/.test(prev);
-    if (isListItem && prev !== "" && !prevIsBlank && !prevIsList) {
+    const isNested = /^[ \t]{2,}(?:[-*+]\s+|\d{1,2}\.\s+)/.test(line);
+    if (isListItem && !isNested && prev !== "" && !prevIsBlank && !prevIsList) {
       fixed.push("");
     }
     fixed.push(line);
   }
   out = fixed.join("\n").replace(/\n{3,}/g, "\n\n").trim();
 
-  // Restore stashed math spans.
-  return out.replace(/\u0000MATH(\d+)\u0000/g, (_, idx: string) => mathSlots[Number(idx)] ?? "");
-}
-
-/**
- * Normalizes common LLM Markdown and LaTeX glitches outside fenced and inline code spans:
- * - Converts `\(...\)` and `\[...\]` into KaTeX-parsed `$...$` / `$$...$$`.
- * - Escapes currency `$` tokens so prices never turn into math.
- * - Fixes collapsed inline bullets, inline numbered lists, and glued `**Bottom line:**` lead-ins.
- */
-export function normalizeMarkdown(raw: string): string {
-  if (!raw) return "";
-  const text = raw.replace(/\r\n/g, "\n");
-  const segments = text.split(/(```[\s\S]*?```|`[^`\n]+`)/g);
-  return segments
-    .map((seg, idx) => (idx % 2 === 1 ? seg : normalizeProseSegment(seg)))
-    .join("");
+  // Restore math spans first, then code spans (so code stays verbatim).
+  out = out.replace(/\u0000MATH(\d+)\u0000/g, (_, idx: string) => mathSlots[Number(idx)] ?? "");
+  out = out.replace(/\u0000CODE(\d+)\u0000/g, (_, idx: string) => codeSlots[Number(idx)] ?? "");
+  return out;
 }
 
 const MARKDOWN_COMPONENTS: Components = {
@@ -110,7 +118,11 @@ const MARKDOWN_COMPONENTS: Components = {
   ol: ({ children }) => (
     <ol className="mb-3 list-decimal space-y-1.5 pl-5 marker:text-[#828794] last:mb-0">{children}</ol>
   ),
-  li: ({ children }) => <li className="leading-[1.64] pl-0.5 [&>p]:mb-1 [&>p:last-child]:mb-0">{children}</li>,
+  li: ({ children }) => (
+    <li className="leading-[1.64] pl-0.5 [&>p]:mb-1 [&>p:last-child]:mb-0 [&_ul]:mt-1.5 [&_ul]:mb-0 [&_ol]:mt-1.5 [&_ol]:mb-0">
+      {children}
+    </li>
+  ),
   blockquote: ({ children }) => (
     <blockquote className="mb-3 border-l-2 border-[#638cff]/60 pl-3.5 text-[#c8cdd8] last:mb-0">
       {children}
